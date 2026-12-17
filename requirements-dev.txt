@@ -1,0 +1,5 @@
+# Note: boto3 is preinstalled in the AWS Lambda Python 3.13 runtime.
+# Keep it here for local development and automated testing.
+boto3
+uvicorn
+pytest

@@ -1,0 +1,6 @@
+fastapi
+mangum
+pydantic
+httpx
+numpy
+python-dotenv

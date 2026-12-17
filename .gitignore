@@ -1,0 +1,20 @@
+# Environment & secrets
+.env
+
+# Virtual environments
+venv/
+.venv/
+
+# Python caches & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build & Lambda deployment artifacts
+*.zip
+build/
+dist/
+
+# Local development data & test caches
+local_data/
+.pytest_cache/
