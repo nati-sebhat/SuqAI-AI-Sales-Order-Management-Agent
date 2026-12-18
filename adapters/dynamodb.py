@@ -18,7 +18,7 @@ from botocore.exceptions import ClientError
 class DynamoDBAdapter:
     """Thin boto3 DynamoDB resource wrapper scoped by shop_id."""
 
-    def __init__(self, region_name: str = "us-east-1", table_prefix: str = "") -> None:
+    def __init__(self, region_name: str = "eu-north-1", table_prefix: str = "") -> None:
         self._region_name = region_name
         self._table_prefix = table_prefix
         self._resource: Any = None
