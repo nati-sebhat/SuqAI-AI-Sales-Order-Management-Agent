@@ -9,14 +9,19 @@ from __future__ import annotations
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
+from enum import Enum
 from typing import Any
 
 import boto3
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 
 class DynamoDBAdapter:
     """Thin boto3 DynamoDB resource wrapper scoped by shop_id."""
+
+    _CONVERSATION_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
+    _PENDING_ACTION_TTL_SECONDS = 30 * 60  # 30 minutes
 
     def __init__(self, region_name: str = "eu-north-1", table_prefix: str = "") -> None:
         self._region_name = region_name
@@ -31,6 +36,27 @@ class DynamoDBAdapter:
 
     def _table(self, name: str) -> Any:
         return self.resource.Table(f"{self._table_prefix}{name}")
+
+    @classmethod
+    def _sanitize_value(cls, value: Any) -> Any:
+        """Convert datetime/Enum for DynamoDB and block raw floats."""
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, Enum):
+            return value.value
+        if isinstance(value, float):
+            raise TypeError(
+                "float is disallowed for DynamoDB values; use Decimal or str."
+            )
+        if isinstance(value, list):
+            return [cls._sanitize_value(item) for item in value]
+        if isinstance(value, dict):
+            return {k: cls._sanitize_value(v) for k, v in value.items()}
+        return value
+
+    @classmethod
+    def _prepare_item(cls, data: dict[str, Any]) -> dict[str, Any]:
+        return {k: cls._sanitize_value(v) for k, v in data.items()}
 
     def mark_update_processed(
         self,
@@ -110,76 +136,211 @@ class DynamoDBAdapter:
             raise
 
     # ------------------------------------------------------------------
-    # TODO stubs for remaining CRUD operations across the 7 tables
+    # CRUD operations across the 7 tables
     # ------------------------------------------------------------------
 
     def get_shop(self, shop_id: str) -> dict[str, Any] | None:
-        """TODO: Fetch a shop record by shop_id from Shops."""
-        raise NotImplementedError("TODO: implement get_shop")
+        """Fetch a shop record by shop_id from Shops."""
+        resp = self._table("Shops").get_item(
+            Key={"shop_id": shop_id, "sk": "METADATA"}
+        )
+        item = resp.get("Item")
+        if item is None:
+            return None
+        item.pop("sk", None)
+        return item
 
     def get_shop_by_owner(self, owner_telegram_id: int) -> dict[str, Any] | None:
-        """TODO: Query Shops GSI on owner_telegram_id."""
-        raise NotImplementedError("TODO: implement get_shop_by_owner")
+        """Query Shops GSI on owner_telegram_id."""
+        resp = self._table("Shops").query(
+            IndexName="owner_telegram_id-index",
+            KeyConditionExpression=Key("owner_telegram_id").eq(int(owner_telegram_id)),
+            Limit=1,
+        )
+        items = resp.get("Items", [])
+        if not items:
+            return None
+        item = items[0]
+        item.pop("sk", None)
+        return item
 
     def put_shop(self, shop_data: dict[str, Any]) -> None:
-        """TODO: Create or update a shop record in Shops."""
-        raise NotImplementedError("TODO: implement put_shop")
+        """Create or update a shop record in Shops."""
+        item = self._prepare_item(shop_data)
+        if not item.get("shop_id"):
+            raise ValueError("shop_data must include a non-empty 'shop_id'.")
+        if "owner_telegram_id" in item and item["owner_telegram_id"] is not None:
+            item["owner_telegram_id"] = int(item["owner_telegram_id"])
+        item["sk"] = "METADATA"
+        item.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
+        self._table("Shops").put_item(Item=item)
 
     def get_product(self, shop_id: str, product_id: str) -> dict[str, Any] | None:
-        """TODO: Fetch a single product scoped by shop_id and product_id."""
-        raise NotImplementedError("TODO: implement get_product")
+        """Fetch a single product scoped by shop_id and product_id."""
+        resp = self._table("Products").get_item(
+            Key={"shop_id": shop_id, "product_id": product_id}
+        )
+        return resp.get("Item")
 
     def list_products(self, shop_id: str, active_only: bool = True) -> list[dict[str, Any]]:
-        """TODO: Query all products for shop_id from Products."""
-        raise NotImplementedError("TODO: implement list_products")
+        """Query all products for shop_id from Products."""
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("shop_id").eq(shop_id),
+        }
+        if active_only:
+            query_kwargs["FilterExpression"] = Attr("is_active").eq(True)
+
+        items: list[dict[str, Any]] = []
+        table = self._table("Products")
+        while True:
+            resp = table.query(**query_kwargs)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        return items
 
     def put_product(self, product_data: dict[str, Any]) -> None:
-        """TODO: Insert or update a product record (preserving Decimal price) in Products."""
-        raise NotImplementedError("TODO: implement put_product")
+        """Insert or update a product record (preserving Decimal price) in Products."""
+        item = self._prepare_item(product_data)
+        if not item.get("shop_id") or not item.get("product_id"):
+            raise ValueError("product_data must include non-empty 'shop_id' and 'product_id'.")
+        if "price" in item and item["price"] is not None:
+            item["price"] = self.to_decimal(item["price"])
+        item.setdefault("is_active", True)
+        item.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
+        self._table("Products").put_item(Item=item)
 
     def restore_stock(self, shop_id: str, product_id: str, qty: int) -> None:
-        """TODO: Atomically increment stock_qty back on order cancellation."""
-        raise NotImplementedError("TODO: implement restore_stock")
+        """Atomically increment stock_qty back on order cancellation."""
+        if qty <= 0:
+            raise ValueError("qty must be positive.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self._table("Products").update_item(
+            Key={"shop_id": shop_id, "product_id": product_id},
+            UpdateExpression="SET stock_qty = stock_qty + :qty, updated_at = :now",
+            ConditionExpression="attribute_exists(product_id)",
+            ExpressionAttributeValues={
+                ":qty": qty,
+                ":now": now_iso,
+            },
+        )
 
     def get_conversation_state(
         self,
         shop_id: str,
         buyer_telegram_id: int,
     ) -> dict[str, Any] | None:
-        """TODO: Fetch ConversationState for (shop_id, buyer_telegram_id)."""
-        raise NotImplementedError("TODO: implement get_conversation_state")
+        """Fetch ConversationState for (shop_id, buyer_telegram_id)."""
+        resp = self._table("ConversationState").get_item(
+            Key={
+                "shop_id": shop_id,
+                "buyer_telegram_id": str(buyer_telegram_id),
+            }
+        )
+        item = resp.get("Item")
+        if item is None:
+            return None
+        ttl = item.get("ttl")
+        if ttl is not None and int(ttl) <= int(time.time()):
+            return None
+        return item
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
-        """TODO: Save ConversationState with 7-day TTL."""
-        raise NotImplementedError("TODO: implement put_conversation_state")
+        """Save ConversationState with 7-day TTL."""
+        item = self._prepare_item(state_data)
+        if not item.get("shop_id") or item.get("buyer_telegram_id") is None:
+            raise ValueError("state_data must include 'shop_id' and 'buyer_telegram_id'.")
+        item["buyer_telegram_id"] = str(item["buyer_telegram_id"])
+        item.setdefault("ttl", int(time.time()) + self._CONVERSATION_TTL_SECONDS)
+        item["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self._table("ConversationState").put_item(Item=item)
 
     def put_pending_action(self, action_data: dict[str, Any]) -> None:
-        """TODO: Save PendingActions item with 30-minute TTL."""
-        raise NotImplementedError("TODO: implement put_pending_action")
+        """Save PendingActions item with 30-minute TTL."""
+        item = self._prepare_item(action_data)
+        if not item.get("action_id"):
+            raise ValueError("action_data must include a non-empty 'action_id'.")
+        item["sk"] = "METADATA"
+        item.setdefault("ttl", int(time.time()) + self._PENDING_ACTION_TTL_SECONDS)
+        self._table("PendingActions").put_item(Item=item)
 
     def get_pending_action(self, action_id: str) -> dict[str, Any] | None:
-        """TODO: Fetch PendingActions item by action_id."""
-        raise NotImplementedError("TODO: implement get_pending_action")
+        """Fetch PendingActions item by action_id."""
+        resp = self._table("PendingActions").get_item(
+            Key={"action_id": action_id, "sk": "METADATA"}
+        )
+        item = resp.get("Item")
+        if item is None:
+            return None
+        ttl = item.get("ttl")
+        if ttl is not None and int(ttl) <= int(time.time()):
+            return None
+        item.pop("sk", None)
+        return item
 
     def delete_pending_action(self, action_id: str) -> None:
-        """TODO: Delete a resolved PendingActions item."""
-        raise NotImplementedError("TODO: implement delete_pending_action")
+        """Delete a resolved PendingActions item."""
+        self._table("PendingActions").delete_item(
+            Key={"action_id": action_id, "sk": "METADATA"}
+        )
 
     def put_order(self, order_data: dict[str, Any]) -> None:
-        """TODO: Persist an Order record (Decimal totals) in Orders."""
-        raise NotImplementedError("TODO: implement put_order")
+        """Persist an Order record (Decimal totals) in Orders."""
+        item = self._prepare_item(order_data)
+        if not item.get("shop_id") or not item.get("order_id"):
+            raise ValueError("order_data must include non-empty 'shop_id' and 'order_id'.")
+        if "buyer_telegram_id" in item and item["buyer_telegram_id"] is not None:
+            item["buyer_telegram_id"] = int(item["buyer_telegram_id"])
+        if "delivery_fee" in item and item["delivery_fee"] is not None:
+            item["delivery_fee"] = self.to_decimal(item["delivery_fee"])
+        if "total_amount" in item and item["total_amount"] is not None:
+            item["total_amount"] = self.to_decimal(item["total_amount"])
+        if isinstance(item.get("items"), list):
+            item["items"] = [
+                {
+                    **line,
+                    "unit_price": self.to_decimal(line["unit_price"]),
+                }
+                if isinstance(line, dict) and "unit_price" in line and line["unit_price"] is not None
+                else line
+                for line in item["items"]
+            ]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        item.setdefault("status", "awaiting_payment")
+        item.setdefault("created_at", now_iso)
+        item.setdefault("updated_at", now_iso)
+        self._table("Orders").put_item(Item=item)
 
     def get_order(self, shop_id: str, order_id: str) -> dict[str, Any] | None:
-        """TODO: Fetch an Order record by (shop_id, order_id)."""
-        raise NotImplementedError("TODO: implement get_order")
+        """Fetch an Order record by (shop_id, order_id)."""
+        resp = self._table("Orders").get_item(
+            Key={"shop_id": shop_id, "order_id": order_id}
+        )
+        return resp.get("Item")
 
     def list_orders_by_buyer(
         self,
         shop_id: str,
         buyer_telegram_id: int,
     ) -> list[dict[str, Any]]:
-        """TODO: Query buyer orders partitioned by shop_id."""
-        raise NotImplementedError("TODO: implement list_orders_by_buyer")
+        """Query buyer orders partitioned by shop_id."""
+        query_kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("shop_id").eq(shop_id),
+            "FilterExpression": Attr("buyer_telegram_id").eq(int(buyer_telegram_id)),
+        }
+        items: list[dict[str, Any]] = []
+        table = self._table("Orders")
+        while True:
+            resp = table.query(**query_kwargs)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        items.sort(key=lambda o: str(o.get("created_at", "")), reverse=True)
+        return items
 
     def update_order_status(
         self,
@@ -188,8 +349,33 @@ class DynamoDBAdapter:
         new_status: str,
         expected_status: str | None = None,
     ) -> bool:
-        """TODO: Update order status (optionally guarding transition via ConditionExpression)."""
-        raise NotImplementedError("TODO: implement update_order_status")
+        """Update order status (optionally guarding transition via ConditionExpression)."""
+        new_val = new_status.value if isinstance(new_status, Enum) else new_status
+        now_iso = datetime.now(timezone.utc).isoformat()
+        expr_values: dict[str, Any] = {
+            ":new_status": new_val,
+            ":now": now_iso,
+        }
+        if expected_status is not None:
+            exp_val = expected_status.value if isinstance(expected_status, Enum) else expected_status
+            condition = "attribute_exists(order_id) AND #status = :expected_status"
+            expr_values[":expected_status"] = exp_val
+        else:
+            condition = "attribute_exists(order_id)"
+
+        try:
+            self._table("Orders").update_item(
+                Key={"shop_id": shop_id, "order_id": order_id},
+                UpdateExpression="SET #status = :new_status, updated_at = :now",
+                ConditionExpression=condition,
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues=expr_values,
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def update_payment_status(
         self,
@@ -197,8 +383,26 @@ class DynamoDBAdapter:
         status: str,
         reviewed_by: int | None = None,
     ) -> None:
-        """TODO: Update payment review status in Payments."""
-        raise NotImplementedError("TODO: implement update_payment_status")
+        """Update payment review status in Payments."""
+        status_val = status.value if isinstance(status, Enum) else status
+        now_iso = datetime.now(timezone.utc).isoformat()
+        expr_parts = ["#status = :status", "updated_at = :now"]
+        expr_values: dict[str, Any] = {
+            ":status": status_val,
+            ":now": now_iso,
+        }
+        if reviewed_by is not None:
+            expr_parts.append("reviewed_by = :reviewed_by")
+            expr_parts.append("reviewed_at = :now")
+            expr_values[":reviewed_by"] = int(reviewed_by)
+
+        self._table("Payments").update_item(
+            Key={"provider_ref_key": provider_ref_key, "sk": "METADATA"},
+            UpdateExpression=f"SET {', '.join(expr_parts)}",
+            ConditionExpression="attribute_exists(provider_ref_key)",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues=expr_values,
+        )
 
     @staticmethod
     def to_decimal(value: str | int | Decimal) -> Decimal:
