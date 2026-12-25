@@ -1,11 +1,28 @@
 """Central Telegram update router with idempotency and role-based dispatch.
 
 
+Route handler keys (for optional dependency injection / tests):
+  - "channel_sync"    -> modules.channel_sync.sync.handle_channel_post
+  - "onboarding"      -> modules.seller_onboarding.setup_flow.handle_onboarding_message
+  - "batch_forwarded" -> modules.seller_onboarding.batch_importer.handle_forwarded_batch
+  - "batch_json"      -> modules.seller_onboarding.batch_importer.handle_result_json_upload
+  - "stock_menu"      -> modules.seller_ops.stock_menu.show_stock_menu
+  - "seller_agent"    -> modules.seller_ops.agent.run_seller_agent
+  - "handoff_relay"   -> modules.customer_agent.handoff.relay_handoff_message
+  - "receipt"         -> modules.payments.receipt_handler.handle_receipt_submission
+  - "buyer_orders"    -> modules.orders.fulfillment.handle_buyer_orders_command
+  - "customer_agent"  -> modules.customer_agent.agent.run_customer_agent
 """
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import logging
+import re
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 from adapters.dynamodb import DynamoDBAdapter
@@ -15,33 +32,326 @@ from app.telegram_client import TelegramClient
 
 logger = logging.getLogger(__name__)
 
+RouteHandler = Callable[..., Awaitable[Any]]
+
+_SESSION_SHOP_ID = "SYS#SESSION"
+_QUOTA_SHOP_PREFIX = "QUOTA#"
+_SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_QUOTA_TTL_SECONDS = 2 * 24 * 3600  # 48 hours
+
+_START_PARAM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_PAYMENT_KEYWORD_RE = re.compile(
+    r"(?:telebirr|cbe|abyssinia|dashen|awash|m-?pesa|receipt|transaction|tx\s*id|ref\b|ደረሰኝ|ትራንዛክሽን|ክፍያ)",
+    re.IGNORECASE,
+)
+_TX_REF_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{8,32}\b)(?=.*\d)[A-Za-z0-9_-]+\b")
+
+_ROUTE_TARGETS: dict[str, tuple[str, str]] = {
+    "channel_sync": ("modules.channel_sync.sync", "handle_channel_post"),
+    "onboarding": ("modules.seller_onboarding.setup_flow", "handle_onboarding_message"),
+    "batch_forwarded": ("modules.seller_onboarding.batch_importer", "handle_forwarded_batch"),
+    "batch_json": ("modules.seller_onboarding.batch_importer", "handle_result_json_upload"),
+    "stock_menu": ("modules.seller_ops.stock_menu", "show_stock_menu"),
+    "seller_agent": ("modules.seller_ops.agent", "run_seller_agent"),
+    "handoff_relay": ("modules.customer_agent.handoff", "relay_handoff_message"),
+    "receipt": ("modules.payments.receipt_handler", "handle_receipt_submission"),
+    "buyer_orders": ("modules.orders.fulfillment", "handle_buyer_orders_command"),
+    "customer_agent": ("modules.customer_agent.agent", "run_customer_agent"),
+}
+
+
+def _parse_command(text: str) -> tuple[str | None, str]:
+    if not text.startswith("/"):
+        return None, ""
+    parts = text.split(None, 1)
+    cmd = parts[0].split("@", 1)[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return cmd, arg
+
+
+def _parse_start_deep_link(arg: str) -> tuple[str | None, str | None]:
+    if not arg or not _START_PARAM_RE.match(arg) or not arg.startswith("shop_"):
+        return None, None
+    remainder = arg[5:]
+    if not remainder:
+        return None, None
+    if "_prod_" in remainder:
+        shop_id, product_id = remainder.split("_prod_", 1)
+        if not shop_id or not product_id:
+            return None, None
+        return shop_id, product_id
+    return remainder, None
+
+
+def _is_forwarded(message: dict[str, Any]) -> bool:
+    return bool(
+        message.get("forward_origin")
+        or message.get("forward_from_chat")
+        or message.get("forward_date")
+    )
+
+
+def _is_import_document(message: dict[str, Any]) -> bool:
+    doc = message.get("document")
+    if not isinstance(doc, dict):
+        return False
+    file_name = str(doc.get("file_name") or "").lower()
+    mime_type = str(doc.get("mime_type") or "").lower()
+    return file_name.endswith((".json", ".html", ".htm")) or mime_type in (
+        "application/json",
+        "text/json",
+        "text/html",
+    )
+
+
+def _looks_like_receipt(message: dict[str, Any], text: str) -> bool:
+    if message.get("photo"):
+        return True
+    doc = message.get("document")
+    if isinstance(doc, dict):
+        mime_type = str(doc.get("mime_type") or "").lower()
+        if mime_type.startswith("image/") or mime_type == "application/pdf":
+            return True
+    caption = message.get("caption")
+    combined = (text or (caption if isinstance(caption, str) else "")).strip()
+    if not combined:
+        return False
+    return bool(_PAYMENT_KEYWORD_RE.search(combined) or _TX_REF_TOKEN_RE.search(combined))
+
+
+def _load_session(db: DynamoDBAdapter, user_id: int) -> dict[str, Any]:
+    state = db.get_conversation_state(_SESSION_SHOP_ID, user_id)
+    return dict(state) if isinstance(state, dict) else {}
+
+
+def _save_session(
+    db: DynamoDBAdapter,
+    user_id: int,
+    existing: dict[str, Any] | None = None,
+    **updates: Any,
+) -> dict[str, Any]:
+    state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    state.setdefault("mode", "bot")
+    state.setdefault("cart", [])
+    state.setdefault("history", [])
+    state.update(updates)
+    state["shop_id"] = _SESSION_SHOP_ID
+    state["buyer_telegram_id"] = user_id
+    state["ttl"] = int(time.time()) + _SESSION_TTL_SECONDS
+    db.put_conversation_state(state)
+    return state
+
+
+def _check_and_increment_daily_quota(
+    db: DynamoDBAdapter,
+    shop_id: str,
+    cap: int,
+) -> bool:
+    """Return True and increment today's shop counter if under cap; False if capped."""
+    if cap <= 0:
+        return True
+    day_key = int(datetime.now(timezone.utc).strftime("%Y%m%d"))
+    quota_pk = f"{_QUOTA_SHOP_PREFIX}{shop_id}"
+    state = db.get_conversation_state(quota_pk, day_key)
+    raw_count = state.get("msg_count", 0) if isinstance(state, dict) else 0
+    if isinstance(raw_count, bool) or raw_count is None:
+        count = 0
+    else:
+        count = int(raw_count)
+
+    if count >= cap:
+        return False
+
+    db.put_conversation_state(
+        {
+            "shop_id": quota_pk,
+            "buyer_telegram_id": day_key,
+            "mode": "quota",
+            "cart": [],
+            "history": [],
+            "msg_count": count + 1,
+            "ttl": int(time.time()) + _QUOTA_TTL_SECONDS,
+        }
+    )
+    return True
+
+
+def _find_awaiting_payment_order_id(
+    db: DynamoDBAdapter,
+    shop_id: str,
+    buyer_id: int,
+) -> str | None:
+    orders = db.list_orders_by_buyer(shop_id, buyer_id)
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        status = order.get("status")
+        status_val = status.value if hasattr(status, "value") else status
+        if str(status_val or "").lower() == "awaiting_payment":
+            order_id = order.get("order_id")
+            if isinstance(order_id, str) and order_id:
+                return order_id
+    return None
+
+
+def _select_handler_kwargs(
+    handler: RouteHandler,
+    *,
+    db: DynamoDBAdapter,
+    telegram: TelegramClient,
+    settings: Settings,
+) -> dict[str, Any]:
+    params = inspect.signature(handler).parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    allowed = {
+        name
+        for name, p in params.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    candidates = {"db": db, "telegram": telegram, "settings": settings}
+    return {k: v for k, v in candidates.items() if has_var_kw or k in allowed}
+
+
+def _resolve_handler(
+    route_key: str,
+    handlers: Mapping[str, RouteHandler] | None,
+) -> RouteHandler:
+    if handlers is not None and route_key in handlers:
+        return handlers[route_key]
+    module_name, func_name = _ROUTE_TARGETS[route_key]
+    module = importlib.import_module(module_name)
+    handler = getattr(module, func_name)
+    if not callable(handler):
+        raise TypeError(f"{module_name}.{func_name} is not callable.")
+    return handler
+
+
+async def _invoke_route_handler(
+    route_key: str,
+    *args: Any,
+    db: DynamoDBAdapter,
+    telegram: TelegramClient,
+    settings: Settings,
+    handlers: Mapping[str, RouteHandler] | None = None,
+    notify_chat_id: int | None = None,
+    unimplemented_text: str | None = None,
+) -> dict[str, Any]:
+    module_name, _ = _ROUTE_TARGETS[route_key]
+    try:
+        handler = _resolve_handler(route_key, handlers)
+        kwargs = _select_handler_kwargs(handler, db=db, telegram=telegram, settings=settings)
+        await handler(*args, **kwargs)
+    except NotImplementedError:
+        logger.info("Handler for route '%s' is not implemented yet.", route_key)
+        if notify_chat_id is not None and unimplemented_text:
+            await telegram.send_message(notify_chat_id, unimplemented_text)
+        return {"status": "unimplemented", "route": route_key}
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+        logger.info("Module '%s' for route '%s' is not available yet.", module_name, route_key)
+        if notify_chat_id is not None and unimplemented_text:
+            await telegram.send_message(notify_chat_id, unimplemented_text)
+        return {"status": "unimplemented", "route": route_key}
+    return {"status": "ok", "route": route_key}
+
+
+async def _handle_buyer_start_deep_link(
+    *,
+    shop_id: str,
+    product_id: str | None,
+    sender_id: int,
+    session: dict[str, Any],
+    is_seller: bool,
+    db: DynamoDBAdapter,
+    telegram: TelegramClient,
+) -> dict[str, Any]:
+    target_shop = db.get_shop(shop_id)
+    if not isinstance(target_shop, dict):
+        await telegram.send_message(
+            sender_id,
+            "Sorry, that shop link isn't active right now.",
+        )
+        return {"status": "ignored", "reason": "shop_not_found", "shop_id": shop_id}
+
+    session_updates: dict[str, Any] = {
+        "active_shop_id": shop_id,
+        "pending_product_id": product_id,
+    }
+    if is_seller:
+        session_updates["testbuyer_mode"] = True
+    _save_session(db, sender_id, existing=session, **session_updates)
+
+    shop_name = str(target_shop.get("shop_name") or shop_id)
+    currency = str(target_shop.get("currency") or "ETB")
+    lines = [f"Welcome to {shop_name}!"]
+
+    if product_id:
+        product = db.get_product(shop_id, product_id)
+        if isinstance(product, dict) and product.get("is_active", True):
+            name = str(product.get("name") or product_id)
+            price = product.get("price")
+            if price is not None:
+                lines.append(f"Selected item: {name} — {price} {currency}")
+            else:
+                lines.append(f"Selected item: {name}")
+
+    lines.append("Ask any question about this shop or product, or send /orders to track orders.")
+    if is_seller:
+        lines.append("(Preview mode active — send /testbuyer to return to seller mode.)")
+
+    await telegram.send_message(sender_id, "\n".join(lines))
+    return {
+        "status": "ok",
+        "route": "buyer_deep_link",
+        "shop_id": shop_id,
+        "product_id": product_id,
+    }
+
 
 async def route_update(
     update: dict[str, Any],
     settings: Settings,
     db: DynamoDBAdapter,
     telegram: TelegramClient,
+    *,
+    handlers: Mapping[str, RouteHandler] | None = None,
 ) -> dict[str, Any]:
     """Process one Telegram Update payload with ProcessedUpdates idempotency."""
     update_id = update.get("update_id")
-    if update_id is not None:
+    if update_id is not None and not isinstance(update_id, bool):
         is_new = db.mark_update_processed(update_id)
         if not is_new:
             logger.info("Duplicate update_id=%s ignored.", update_id)
             return {"status": "duplicate", "update_id": update_id}
 
     # 1. Zero-token inline button callbacks
-    if "callback_query" in update:
-        # Dispatches to onb:, ing:, cust:, stk:, ord:, pay: handlers.
-        await dispatch_callback(update["callback_query"], telegram)
-        return {"status": "ok", "route": "callback_query"}
+    callback_query = update.get("callback_query")
+    if isinstance(callback_query, dict):
+        result = await dispatch_callback(
+            callback_query,
+            telegram,
+            db=db,
+            settings=settings,
+        )
+        return {"status": result.get("status", "ok"), "route": "callback_query"}
 
     # 2. Connected Telegram channel posts (new or edited)
     if "channel_post" in update or "edited_channel_post" in update:
-        post = update.get("channel_post") or update.get("edited_channel_post") or {}
-        # TODO(Natnael): Dispatch channel_post / edited_channel_post to modules.channel_sync.sync
-        logger.debug("Channel post event received: chat_id=%s", (post.get("chat") or {}).get("id"))
-        return {"status": "ok", "route": "channel_post"}
+        is_edited = "edited_channel_post" in update and "channel_post" not in update
+        post = update.get("channel_post") if "channel_post" in update else update.get("edited_channel_post")
+        if not isinstance(post, dict):
+            return {"status": "ignored", "reason": "invalid_channel_post"}
+        result = await _invoke_route_handler(
+            "channel_sync",
+            post,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+        )
+        result["edited"] = is_edited
+        return result
 
     # 3. Private direct messages (seller DM, /testbuyer preview, active handoff, or buyer DM)
     message = update.get("message")
@@ -53,28 +363,240 @@ async def route_update(
         return {"status": "ignored", "reason": "non_private_chat"}
 
     sender_id = (message.get("from") or {}).get("id")
-    text = (message.get("text") or "").strip()
+    if isinstance(sender_id, bool) or not isinstance(sender_id, int) or sender_id <= 0:
+        return {"status": "ignored", "reason": "missing_sender_id"}
 
-    # TODO(Natnael): Implement role & state dispatch:
-    #   a) Check Shops table (GSI on owner_telegram_id) to detect registered seller.
-    #   b) Handle /testbuyer toggle so a seller can preview their own storefront as a buyer
-    #      and exit back to seller mode cleanly.
-    #   c) Route seller DM (unless in /testbuyer mode) to:
-    #      - /start onboarding or forwarded/JSON batch import (modules/seller_onboarding)
-    #      - /stock zero-token quick-editor (modules/seller_ops/stock_menu.py)
-    #      - seller operations agent (modules/seller_ops/agent.py)
-    #   d) Check ConversationState for active human handoff (mode == "handoff") ->
-    #      relay message two-way via modules/customer_agent/handoff.py.
-    #   e) Route buyer DM:
-    #      - Parse /start shop_<id> or /start shop_<id>_prod_<prod_id> deep links
-    #      - Enforce daily per-shop message cap (settings.daily_shop_msg_cap)
-    #      - Route receipt photos / transaction references for awaiting_payment orders
-    #        to modules/payments/receipt_handler.py
-    #      - Route /orders lookup to modules/orders/fulfillment.py
-    #      - Route buyer chat to modules/customer_agent/agent.py
-    logger.debug(
-        "Private message received: sender_id=%s has_text=%s",
+    raw_text = message.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    command, cmd_arg = _parse_command(text)
+
+    seller_shop = db.get_shop_by_owner(sender_id)
+    is_seller = isinstance(seller_shop, dict) and bool(seller_shop.get("shop_id"))
+    seller_shop_id = str(seller_shop["shop_id"]) if is_seller else ""
+    session = _load_session(db, sender_id)
+    testbuyer_mode = bool(session.get("testbuyer_mode", False))
+
+    # a) Seller /testbuyer toggle
+    if command == "/testbuyer":
+        if not is_seller:
+            await telegram.send_message(
+                sender_id,
+                "Only registered shop owners can use /testbuyer.",
+            )
+            return {"status": "ignored", "reason": "not_a_seller"}
+        new_mode = not testbuyer_mode
+        if new_mode:
+            _save_session(
+                db,
+                sender_id,
+                existing=session,
+                testbuyer_mode=True,
+                active_shop_id=seller_shop_id,
+                pending_product_id=None,
+            )
+            await telegram.send_message(
+                sender_id,
+                "Buyer preview mode enabled. You are now chatting as a buyer in your shop. Send /testbuyer again to return to seller mode.",
+            )
+        else:
+            _save_session(
+                db,
+                sender_id,
+                existing=session,
+                testbuyer_mode=False,
+                pending_product_id=None,
+            )
+            await telegram.send_message(
+                sender_id,
+                "Exited buyer preview mode. You are back in seller mode.",
+            )
+        return {"status": "ok", "route": "testbuyer_toggle", "testbuyer_mode": new_mode}
+
+    # b) Buyer /start shop_<id>[_prod_<prod_id>] deep link (works for buyers & seller preview)
+    if command == "/start":
+        shop_id, product_id = _parse_start_deep_link(cmd_arg)
+        if shop_id is not None:
+            return await _handle_buyer_start_deep_link(
+                shop_id=shop_id,
+                product_id=product_id,
+                sender_id=sender_id,
+                session=session,
+                is_seller=is_seller,
+                db=db,
+                telegram=telegram,
+            )
+
+    # c) Seller DM (unless in /testbuyer mode)
+    if is_seller and not testbuyer_mode:
+        if command == "/start":
+            return await _invoke_route_handler(
+                "onboarding",
+                sender_id,
+                message,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Seller onboarding wizard is not available yet.",
+            )
+        if command == "/stock":
+            return await _invoke_route_handler(
+                "stock_menu",
+                seller_shop_id,
+                sender_id,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="The /stock quick-editor is not available yet.",
+            )
+        if _is_import_document(message):
+            return await _invoke_route_handler(
+                "batch_json",
+                seller_shop_id,
+                sender_id,
+                message["document"],
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Catalog JSON import is not available yet.",
+            )
+        if _is_forwarded(message):
+            return await _invoke_route_handler(
+                "batch_forwarded",
+                seller_shop_id,
+                sender_id,
+                [message],
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Forwarded batch import is not available yet.",
+            )
+        if session.get("mode") == "handoff":
+            return await _invoke_route_handler(
+                "handoff_relay",
+                seller_shop_id,
+                sender_id,
+                message,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Human handoff relay is not available yet.",
+            )
+        return await _invoke_route_handler(
+            "seller_agent",
+            seller_shop_id,
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Seller assistant is not available yet. Try /stock or /testbuyer.",
+        )
+
+    # d) New non-seller /start (without shop_ deep link) -> seller onboarding
+    if command == "/start":
+        return await _invoke_route_handler(
+            "onboarding",
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Welcome to SuqAI! Open a shop link to browse products, or check back soon to register your shop.",
+        )
+
+    active_shop_id = session.get("active_shop_id")
+    if not isinstance(active_shop_id, str) or not active_shop_id.strip():
+        return await _invoke_route_handler(
+            "onboarding",
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Open a shop's Telegram link to browse products, or send /start to set up your own shop.",
+        )
+    active_shop_id = active_shop_id.strip()
+
+    # e) Buyer /orders lookup (exempt from daily AI cap)
+    if command == "/orders":
+        return await _invoke_route_handler(
+            "buyer_orders",
+            active_shop_id,
+            sender_id,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Order tracking is not available yet.",
+        )
+
+    # f) Active human handoff relay (exempt from daily AI cap)
+    conv_state = db.get_conversation_state(active_shop_id, sender_id)
+    if isinstance(conv_state, dict) and conv_state.get("mode") == "handoff":
+        return await _invoke_route_handler(
+            "handoff_relay",
+            active_shop_id,
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Your message couldn't be relayed right now.",
+        )
+
+    # g) Receipt photo or transaction reference for awaiting_payment orders (exempt from AI cap)
+    if _looks_like_receipt(message, text):
+        awaiting_order_id = _find_awaiting_payment_order_id(db, active_shop_id, sender_id)
+        if awaiting_order_id is not None:
+            return await _invoke_route_handler(
+                "receipt",
+                message,
+                active_shop_id,
+                awaiting_order_id,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Receipt verification is not available yet.",
+            )
+
+    # h) Daily per-shop AI message cap before invoking buyer agent
+    if not _check_and_increment_daily_quota(db, active_shop_id, settings.daily_shop_msg_cap):
+        await telegram.send_message(
+            sender_id,
+            "This shop has reached its daily automated reply limit. Please try again tomorrow or wait for the shop owner.",
+        )
+        return {"status": "rate_limited", "route": "customer_agent", "shop_id": active_shop_id}
+
+    return await _invoke_route_handler(
+        "customer_agent",
+        active_shop_id,
         sender_id,
-        bool(text),
+        message,
+        db=db,
+        telegram=telegram,
+        settings=settings,
+        handlers=handlers,
+        notify_chat_id=sender_id,
+        unimplemented_text="Automated sales replies are not available yet.",
     )
-    return {"status": "ok", "route": "private_message"}
