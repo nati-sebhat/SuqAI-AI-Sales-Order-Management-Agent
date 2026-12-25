@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from typing import Any
 
@@ -19,9 +20,15 @@ from app.telegram_client import TelegramClient
 
 settings: Settings = get_settings()
 logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO))
+# Keep httpx/httpcore out of INFO/DEBUG logs so bot tokens in Telegram URLs are not logged.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SuqAI Bot API", version="0.1.0")
+
+_db: DynamoDBAdapter | None = None
+_telegram: TelegramClient | None = None
 
 
 def _build_clients(cfg: Settings) -> tuple[DynamoDBAdapter, TelegramClient]:
@@ -31,6 +38,14 @@ def _build_clients(cfg: Settings) -> tuple[DynamoDBAdapter, TelegramClient]:
     )
     telegram = TelegramClient(bot_token=cfg.telegram_bot_token)
     return db, telegram
+
+
+def _get_clients(cfg: Settings) -> tuple[DynamoDBAdapter, TelegramClient]:
+    """Lazily reuse DynamoDB and Telegram clients across warm Lambda invocations."""
+    global _db, _telegram
+    if _db is None or _telegram is None:
+        _db, _telegram = _build_clients(cfg)
+    return _db, _telegram
 
 
 @app.get("/health")
@@ -49,15 +64,33 @@ async def telegram_webhook(
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Receive Telegram Bot API webhook updates on AWS Lambda."""
-    if (
-        settings.telegram_webhook_secret
-        and x_telegram_bot_api_secret_token != settings.telegram_webhook_secret
-    ):
-        raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+    if settings.app_env == "aws" and not settings.telegram_webhook_secret:
+        logger.error("TELEGRAM_WEBHOOK_SECRET must be set when APP_ENV=aws.")
+        raise HTTPException(
+            status_code=500,
+            detail="Webhook secret is not configured.",
+        )
 
-    update = await request.json()
-    db, telegram = _build_clients(settings)
-    result = await route_update(update=update, settings=settings, db=db, telegram=telegram)
+    if settings.telegram_webhook_secret:
+        provided = (x_telegram_bot_api_secret_token or "").encode("utf-8")
+        expected = settings.telegram_webhook_secret.encode("utf-8")
+        if not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret token.")
+
+    try:
+        update = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from None
+
+    if not isinstance(update, dict):
+        raise HTTPException(status_code=400, detail="Update payload must be a JSON object.")
+
+    db, telegram = _get_clients(settings)
+    try:
+        result = await route_update(update=update, settings=settings, db=db, telegram=telegram)
+    except Exception:
+        logger.exception("Unhandled error while processing update_id=%s", update.get("update_id"))
+        return {"ok": False, "error": "internal_error"}
     return {"ok": True, **result}
 
 
@@ -70,7 +103,7 @@ async def run_local_polling() -> None:
     if settings.app_env != "local":
         raise RuntimeError("Local polling is only intended when APP_ENV=local.")
 
-    db, telegram = _build_clients(settings)
+    db, telegram = _get_clients(settings)
     bot_username = await telegram.get_bot_username()
     logger.info("Starting local long polling for @%s", bot_username)
 
@@ -80,6 +113,7 @@ async def run_local_polling() -> None:
             updates = await telegram.get_updates(offset=offset, timeout=25)
             for update in updates:
                 update_id = update.get("update_id")
+                # Advance offset before routing so one broken update cannot loop forever locally.
                 if isinstance(update_id, int):
                     offset = update_id + 1
                 await route_update(

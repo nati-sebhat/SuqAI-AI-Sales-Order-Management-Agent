@@ -18,6 +18,8 @@ class TelegramAPIError(RuntimeError):
 class TelegramClient:
     """Async Telegram Bot API client backed by httpx.AsyncClient."""
 
+    _DEFAULT_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB Bot API standard limit
+
     def __init__(self, bot_token: str, timeout: float = 15.0) -> None:
         if not bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN must be set before initializing TelegramClient.")
@@ -27,14 +29,42 @@ class TelegramClient:
         self._timeout = timeout
         self._cached_username: str | None = None
 
-    async def _post(self, method: str, payload: dict[str, Any]) -> Any:
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.post(f"{self._base_url}/{method}", json=payload)
-            response.raise_for_status()
+    def _scrub_token(self, text: str) -> str:
+        return text.replace(self._bot_token, "[REDACTED]")
+
+    async def _post(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+    ) -> Any:
+        req_timeout = self._timeout if timeout is None else timeout
+        try:
+            async with httpx.AsyncClient(timeout=req_timeout) as client:
+                response = await client.post(f"{self._base_url}/{method}", json=payload)
+        except httpx.RequestError as exc:
+            raise TelegramAPIError(
+                f"Telegram API {method} network error: {type(exc).__name__}"
+            ) from None
+
+        try:
             data = response.json()
-        if not data.get("ok"):
-            raise TelegramAPIError(f"Telegram API {method} failed: {data.get('description')}")
-        return data.get("result")
+        except ValueError:
+            data = None
+
+        if isinstance(data, dict):
+            if not data.get("ok"):
+                desc = self._scrub_token(str(data.get("description") or "unknown error"))
+                raise TelegramAPIError(
+                    f"Telegram API {method} failed (HTTP {response.status_code}): {desc}"
+                )
+            return data.get("result")
+
+        if response.status_code >= 400:
+            raise TelegramAPIError(
+                f"Telegram API {method} failed (HTTP {response.status_code})."
+            )
+        raise TelegramAPIError(f"Telegram API {method} returned an invalid JSON response.")
 
     async def get_me(self) -> dict[str, Any]:
         """Fetch bot identity from Telegram and cache its username dynamically."""
@@ -52,6 +82,16 @@ class TelegramClient:
                 raise TelegramAPIError("Telegram getMe did not return a bot username.")
             self._cached_username = str(username)
         return self._cached_username
+
+    async def get_chat_member(self, chat_id: int | str, user_id: int) -> dict[str, Any]:
+        """Fetch a user's or bot's membership status in a channel or group."""
+        result = await self._post(
+            "getChatMember",
+            {"chat_id": chat_id, "user_id": user_id},
+        )
+        if not isinstance(result, dict):
+            raise TelegramAPIError("Telegram API getChatMember returned unexpected result.")
+        return result
 
     async def send_message(
         self,
@@ -91,6 +131,21 @@ class TelegramClient:
             payload["parse_mode"] = parse_mode
         return await self._post("editMessageText", payload)
 
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | bool:
+        """Update or remove the inline keyboard on a text or media message."""
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self._post("editMessageReplyMarkup", payload)
+
     async def answer_callback_query(
         self,
         callback_query_id: str,
@@ -106,17 +161,58 @@ class TelegramClient:
             payload["text"] = text
         return bool(await self._post("answerCallbackQuery", payload))
 
-    async def download_file(self, file_id: str) -> bytes:
-        """Resolve a Telegram file_id via getFile and download its raw bytes."""
+    async def download_file(
+        self,
+        file_id: str,
+        max_bytes: int | None = _DEFAULT_MAX_DOWNLOAD_BYTES,
+    ) -> bytes:
+        """Resolve a Telegram file_id via getFile and download its raw bytes safely."""
         file_info = await self._post("getFile", {"file_id": file_id})
-        file_path = file_info.get("file_path") if isinstance(file_info, dict) else None
+        if not isinstance(file_info, dict):
+            raise TelegramAPIError(f"Unexpected getFile response for file_id={file_id}")
+
+        file_path = file_info.get("file_path")
         if not file_path:
             raise TelegramAPIError(f"Missing file_path for file_id={file_id}")
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.get(f"{self._file_base_url}/{file_path}")
-            response.raise_for_status()
-            return response.content
+        file_size = file_info.get("file_size")
+        if max_bytes is not None and isinstance(file_size, int) and file_size > max_bytes:
+            raise TelegramAPIError(
+                f"File exceeds maximum allowed size of {max_bytes} bytes."
+            )
+
+        url = f"{self._file_base_url}/{str(file_path).lstrip('/')}"
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                async with client.stream("GET", url) as response:
+                    if response.status_code >= 400:
+                        raise TelegramAPIError(
+                            f"Telegram file download failed (HTTP {response.status_code})."
+                        )
+                    if max_bytes is not None:
+                        content_length = response.headers.get("content-length")
+                        if (
+                            content_length
+                            and content_length.isdigit()
+                            and int(content_length) > max_bytes
+                        ):
+                            raise TelegramAPIError(
+                                f"File exceeds maximum allowed size of {max_bytes} bytes."
+                            )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise TelegramAPIError(
+                                f"File exceeds maximum allowed size of {max_bytes} bytes."
+                            )
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+        except httpx.RequestError as exc:
+            raise TelegramAPIError(
+                f"Telegram file download network error: {type(exc).__name__}"
+            ) from None
 
     async def get_updates(
         self,
@@ -127,11 +223,5 @@ class TelegramClient:
         payload: dict[str, Any] = {"timeout": timeout}
         if offset is not None:
             payload["offset"] = offset
-        async with httpx.AsyncClient(timeout=float(timeout) + 10.0) as client:
-            response = await client.post(f"{self._base_url}/getUpdates", json=payload)
-            response.raise_for_status()
-            data = response.json()
-        if not data.get("ok"):
-            raise TelegramAPIError(f"Telegram API getUpdates failed: {data.get('description')}")
-        result = data.get("result")
+        result = await self._post("getUpdates", payload, timeout=float(timeout) + 10.0)
         return result if isinstance(result, list) else []

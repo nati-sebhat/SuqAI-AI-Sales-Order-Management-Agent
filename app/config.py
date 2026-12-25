@@ -22,6 +22,26 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_str(name: str, default: str = "") -> str:
+    """Read an environment variable, falling back if unset or blank."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    return stripped if stripped else default
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer environment variable, falling back if unset or blank."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    if not stripped:
+        return default
+    return int(stripped)
+
+
 class Settings(BaseModel):
     """Typed runtime configuration for SuqAI."""
 
@@ -32,8 +52,8 @@ class Settings(BaseModel):
     telegram_webhook_secret: str = ""
 
     # AWS
-    aws_region: str = "us-east-1"
-    s3_bucket_name: str = "suqai-data-dev"
+    aws_region: str = "eu-north-1"
+    s3_bucket_name: str = ""
     dynamodb_table_prefix: str = ""
 
     # Bedrock models
@@ -68,33 +88,31 @@ class Settings(BaseModel):
     @classmethod
     def from_env(cls) -> Settings:
         """Load configuration from environment variables."""
-        raw_env = os.getenv("APP_ENV", "local").strip().lower()
+        raw_env = _env_str("APP_ENV", "local").lower()
         app_env: Literal["local", "aws"] = "aws" if raw_env == "aws" else "local"
 
         return cls(
             app_env=app_env,
-            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
-            telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
-            aws_region=os.getenv("AWS_REGION", "us-east-1").strip(),
-            s3_bucket_name=os.getenv("S3_BUCKET_NAME", "suqai-data-dev").strip(),
-            dynamodb_table_prefix=os.getenv("DYNAMODB_TABLE_PREFIX", "").strip(),
-            bedrock_chat_model_id=os.getenv(
+            telegram_bot_token=_env_str("TELEGRAM_BOT_TOKEN", ""),
+            telegram_webhook_secret=_env_str("TELEGRAM_WEBHOOK_SECRET", ""),
+            aws_region=_env_str("AWS_REGION", "eu-north-1"),
+            s3_bucket_name=_env_str("S3_BUCKET_NAME", ""),
+            dynamodb_table_prefix=_env_str("DYNAMODB_TABLE_PREFIX", ""),
+            bedrock_chat_model_id=_env_str(
                 "BEDROCK_CHAT_MODEL_ID", "amazon.nova-lite-v1:0"
-            ).strip(),
-            bedrock_embed_model_id=os.getenv(
+            ),
+            bedrock_embed_model_id=_env_str(
                 "BEDROCK_EMBED_MODEL_ID", "amazon.titan-embed-text-v2:0"
-            ).strip(),
-            bedrock_embed_dimensions=int(os.getenv("BEDROCK_EMBED_DIMENSIONS", "512")),
-            local_vector_cache_dir=os.getenv(
+            ),
+            bedrock_embed_dimensions=_env_int("BEDROCK_EMBED_DIMENSIONS", 512),
+            local_vector_cache_dir=_env_str(
                 "LOCAL_VECTOR_CACHE_DIR", "./local_data/vectors"
-            ).strip(),
-            daily_shop_msg_cap=int(os.getenv("DAILY_SHOP_MSG_CAP", "150")),
+            ),
+            daily_shop_msg_cap=_env_int("DAILY_SHOP_MSG_CAP", 150),
             enable_auto_verify=_parse_bool(os.getenv("ENABLE_AUTO_VERIFY"), False),
-            verify_api_url=os.getenv(
-                "VERIFY_API_URL", "https://cheki.et/api/verify"
-            ).strip(),
-            verify_api_key=os.getenv("VERIFY_API_KEY", "").strip(),
-            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+            verify_api_url=_env_str("VERIFY_API_URL", "https://cheki.et/api/verify"),
+            verify_api_key=_env_str("VERIFY_API_KEY", ""),
+            log_level=_env_str("LOG_LEVEL", "INFO").upper(),
         )
 
 
