@@ -18,3 +18,4 @@ dist/
 # Local development data & test caches
 local_data/
 .pytest_cache/
+.venc/

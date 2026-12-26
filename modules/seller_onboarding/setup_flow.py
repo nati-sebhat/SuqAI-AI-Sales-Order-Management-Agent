@@ -1,23 +1,157 @@
-"""Seller mobile /start registration wizard, channel admin check, and deep-link builder.
+"""Seller registration state machine (ONB-1 to ONB-5). Progress is saved after every step."""
+import re
+import uuid
+
+STEPS = ["name", "languages", "phone", "delivery", "pay_provider", "pay_holder", "pay_number", "pay_more", "channel"]
+PROVIDERS = {"telebirr": "Telebirr", "cbe": "CBE", "awash": "Awash", "boa": "Abyssinia"}
+LANGS = {"en": ["en"], "am": ["am"], "both": ["en", "am"]}
+ADMIN = ("administrator", "creator")
 
 
-Callback prefix: onb:
-"""
-
-from __future__ import annotations
-
-from typing import Any
+def buttons(*rows):
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
 
 
-async def handle_onboarding_message(seller_telegram_id: int, message: dict[str, Any]) -> None:
-    """Advance resumable seller registration state machine."""
-    raise NotImplementedError(
-        "TODO: implement handle_onboarding_message in modules/seller_onboarding/setup_flow.py"
-    )
+def normalize_phone(text):
+    digits = re.sub(r"[\s\-()]", "", text or "")
+    m = re.fullmatch(r"(?:\+?251|0)([79]\d{8})", digits)
+    return "+251" + m.group(1) if m else None
 
 
-async def handle_onboarding_callback(callback_query: dict[str, Any]) -> None:
-    """Handle onb: inline wizard actions."""
-    raise NotImplementedError(
-        "TODO: implement handle_onboarding_callback in modules/seller_onboarding/setup_flow.py"
-    )
+class SetupFlow:
+    def __init__(self, tg, db, vectors):
+        self.tg, self.db, self.vectors = tg, db, vectors
+
+    async def start(self, user_id, chat_id):
+        shop = await self.db.get_shop_by_owner(user_id)
+        if shop and shop["status"] != "setup":
+            await self.tg.send_message(chat_id, f"Your shop '{shop['shop_name']}' is already registered.\n"
+                                       f"Buyer link: {await self.link(shop)}")
+        elif shop:
+            await self.tg.send_message(chat_id, "Welcome back. Let's continue where you stopped.")
+            await self.ask(shop, chat_id)
+        else:
+            await self.tg.send_message(chat_id, "Welcome to SuqAI!", buttons([("Register a Shop", "onb:register")]))
+
+    async def ask(self, shop, chat_id):
+        step, kb = shop["setup_step"], None
+        if step == "languages":
+            kb = buttons([("English", "onb:lang:en"), ("አማርኛ", "onb:lang:am"), ("Both", "onb:lang:both")])
+        if step == "pay_provider":
+            kb = buttons(*[[(v, f"onb:pay:{k}")] for k, v in PROVIDERS.items()])
+        if step == "pay_more":
+            kb = buttons([("Add another account", "onb:more:yes"), ("Continue", "onb:more:no")])
+        if step == "channel":
+            kb = buttons([("Check channel again", "onb:check")])
+        text = {
+            "name": "What is your shop's name?",
+            "languages": "Which languages should the bot use with buyers? (Currency is ETB.)",
+            "phone": "What is your contact phone number? Example: 0911234567",
+            "delivery": "Describe your delivery and pickup rules (areas, fees, pickup place).",
+            "pay_provider": "How do you receive payments?",
+            "pay_holder": "What is the account holder's full name?",
+            "pay_number": "What is the account or wallet number?",
+            "pay_more": "Payment account saved.",
+            "channel": "Add me as an administrator of your channel, then send its @username here "
+                       "(or forward any post from it).",
+        }[step]
+        await self.tg.send_message(chat_id, text, kb)
+
+    async def _advance(self, shop, chat_id, step=None):
+        shop["setup_step"] = step or STEPS[STEPS.index(shop["setup_step"]) + 1]
+        await self.db.save_shop(shop)
+        await self.ask(shop, chat_id)
+
+    async def on_callback(self, user_id, chat_id, data):
+        shop = await self.db.get_shop_by_owner(user_id)
+        parts = data.split(":")
+        action, value = parts[1], parts[2] if len(parts) > 2 else ""
+        if action == "register":
+            if shop:
+                return await self.start(user_id, chat_id)
+            shop = {"shop_id": uuid.uuid4().hex[:8], "owner_telegram_id": user_id, "status": "setup",
+                    "setup_step": "name", "currency": "ETB", "payment_accounts": [], "daily_msg_count": 0}
+            await self.db.save_shop(shop)
+            return await self.ask(shop, chat_id)
+        if not shop or shop["status"] != "setup":
+            return  # old button
+        step = shop["setup_step"]
+        if action == "lang" and step == "languages" and value in LANGS:
+            shop["languages"] = LANGS[value]
+            await self._advance(shop, chat_id)
+        elif action == "pay" and step == "pay_provider" and value in PROVIDERS:
+            shop["draft_account"] = {"provider": PROVIDERS[value]}
+            await self._advance(shop, chat_id)
+        elif action == "more" and step == "pay_more":
+            await self._advance(shop, chat_id, "pay_provider" if value == "yes" else "channel")
+        elif action == "check" and step == "channel":
+            if shop.get("channel_ref"):
+                await self.link_channel(shop, chat_id, shop["channel_ref"])
+            else:
+                await self.ask(shop, chat_id)
+
+    async def on_message(self, shop, chat_id, message):
+        step = shop["setup_step"]
+        text = (message.get("text") or "").strip()
+        if step == "channel":
+            origin = (message.get("forward_origin") or {}).get("chat")
+            ref = origin["id"] if origin else None
+            if not ref and re.fullmatch(r"(?:https?://t\.me/|@)[A-Za-z]\w{3,31}", text):
+                ref = "@" + re.split(r"[/@]", text)[-1]
+            if not ref:
+                return await self.ask(shop, chat_id)
+            return await self.link_channel(shop, chat_id, ref)
+        if step in ("languages", "pay_provider", "pay_more") or not text or text.startswith("/"):
+            return await self.ask(shop, chat_id)
+        if step == "name":
+            if not 2 <= len(text) <= 60:
+                return await self.tg.send_message(chat_id, "Please use 2 to 60 characters.")
+            shop["shop_name"] = text
+        elif step == "phone":
+            phone = normalize_phone(text)
+            if not phone:
+                return await self.tg.send_message(chat_id, "That is not a valid Ethiopian phone number. Try again.")
+            shop["contact_phone"] = phone
+        elif step == "delivery":
+            shop["delivery_rules"] = text[:2000]
+        elif step == "pay_holder":
+            shop["draft_account"]["holder"] = text[:80]
+        elif step == "pay_number":
+            number = re.sub(r"[\s\-]", "", text)
+            if not re.fullmatch(r"\+?\d{9,16}", number):
+                return await self.tg.send_message(chat_id, "Please send 9 to 16 digits.")
+            account = shop.pop("draft_account")
+            account["number"] = number
+            shop["payment_accounts"].append(account)
+        await self._advance(shop, chat_id)
+
+    async def link_channel(self, shop, chat_id, ref):
+        """ONB-4. Both the bot AND this seller must be admins, so nobody can claim another's channel."""
+        shop["channel_ref"] = ref
+        await self.db.save_shop(shop)
+        try:
+            chat = await self.tg.get_chat(ref)
+            me = await self.tg.get_me()
+            bot = await self.tg.get_chat_member(chat["id"], me["id"])
+            seller = await self.tg.get_chat_member(chat["id"], shop["owner_telegram_id"])
+        except Exception:
+            chat, bot, seller = {}, {}, {}
+        if chat.get("type") != "channel" or bot.get("status") not in ADMIN or seller.get("status") not in ADMIN:
+            return await self.tg.send_message(
+                chat_id, "I could not verify that channel. Make sure it is your channel and I am an administrator.",
+                buttons([("Check channel again", "onb:check")]))
+        other = await self.db.get_shop_by_channel(chat["id"])
+        if other and other["shop_id"] != shop["shop_id"]:
+            return await self.tg.send_message(chat_id, "That channel is already linked to another shop.")
+        # Index first: if it fails, the shop stays in setup and the seller can retry.
+        await self.vectors.save_chunks(shop["shop_id"], [
+            {"id": "policy-delivery", "type": "policy", "text": shop["delivery_rules"]}])
+        shop.update(channel_id=chat["id"], status="live", setup_step="done")
+        await self.db.save_shop(shop)
+        await self.tg.send_message(
+            chat_id, f"Your shop is live!\nBuyer link: {await self.link(shop)}\n\n"
+                     "Now forward your product posts to me to add them.")
+
+    async def link(self, shop):
+        me = await self.tg.get_me()
+        return f"https://t.me/{me['username']}?start=shop_{shop['shop_id']}"
