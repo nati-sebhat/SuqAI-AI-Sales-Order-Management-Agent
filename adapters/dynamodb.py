@@ -554,6 +554,13 @@ class DynamoDBAdapter:
                 return False
             raise
 
+    def get_payment(self, provider_ref_key: str) -> dict[str, Any] | None:
+        """Fetch a claimed payment reference from Payments."""
+        resp = self._table("Payments").get_item(
+            Key={"provider_ref_key": provider_ref_key, "sk": "METADATA"}
+        )
+        return resp.get("Item")
+
     def update_payment_status(
         self,
         provider_ref_key: str,

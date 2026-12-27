@@ -15,6 +15,9 @@ SELLER, BUYER, STRANGER = 1, 2, 3
 
 
 class FakeDB:
+    def get_conversation_state(self, *args):
+        return None
+
     def __init__(self, status="paid"):
         self.order = {
             "order_id": "o1",
