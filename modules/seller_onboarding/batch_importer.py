@@ -163,3 +163,122 @@ class BatchImporter:
             await self.tg.send_message(chat_id, "Saving failed. Please tap Save All again.")
             raise
         await self.tg.send_message(chat_id, f"Saved {len(chunks)} products.")
+
+
+async def handle_forwarded_batch(
+    shop_id: str,
+    seller_telegram_id: int,
+    messages: list[dict],
+    *,
+    db,
+    telegram,
+    settings=None,
+    vector_store=None,
+    embed_fn=None,
+) -> None:
+    """Router entrypoint for forwarded seller product posts."""
+    from .bridge import build_ports
+    from .parser import parse_product
+
+    shop = db.get_shop(shop_id)
+    if not isinstance(shop, dict) or shop.get("status") == "setup":
+        return
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
+    importer = BatchImporter(telegram, db_port, vec_port, parse_product)
+    for msg in messages:
+        if isinstance(msg, dict):
+            await importer.add_forwarded(shop, seller_telegram_id, msg)
+
+
+async def handle_result_json_upload(
+    shop_id: str,
+    seller_telegram_id: int,
+    document: dict,
+    *,
+    db,
+    telegram,
+    settings=None,
+    vector_store=None,
+    embed_fn=None,
+) -> None:
+    """Router entrypoint for Telegram Desktop result.json catalog imports."""
+    from .bridge import build_ports
+    from .json_import import MAX_BYTES, parse_export
+    from .parser import parse_product
+
+    shop = db.get_shop(shop_id)
+    if not isinstance(shop, dict) or shop.get("status") == "setup":
+        return
+
+    file_name = str(document.get("file_name") or "")
+    if not file_name.lower().endswith(".json"):
+        await telegram.send_message(seller_telegram_id, "Please send the result.json file (not HTML).")
+        return
+    if int(document.get("file_size") or 0) > MAX_BYTES:
+        await telegram.send_message(seller_telegram_id, "The file is over 2 MB. Export a shorter date range.")
+        return
+
+    file_id = str(document.get("file_id") or "")
+    if not file_id:
+        await telegram.send_message(seller_telegram_id, "That file is missing a Telegram file_id.")
+        return
+
+    try:
+        items = parse_export(await telegram.download_file(file_id), parse_product)
+    except ValueError as error:
+        await telegram.send_message(seller_telegram_id, str(error))
+        return
+
+    if not items:
+        await telegram.send_message(seller_telegram_id, "I found no products from the last 60 days.")
+        return
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
+    importer = BatchImporter(telegram, db_port, vec_port, parse_product)
+    for item in items:
+        await importer.add_item(shop, seller_telegram_id, item)
+    await importer.preview(shop, fresh=True)
+
+
+async def handle_import_callback(
+    callback_query: dict,
+    *,
+    db,
+    telegram,
+    settings=None,
+    vector_store=None,
+    embed_fn=None,
+) -> None:
+    """Callback entrypoint for both channel_sync (ing:ok/no) and BatchImporter (ing:save/edit/cancel)."""
+    from .bridge import build_ports, handle_channel_sync_callback, safe_answer_callback
+    from .parser import parse_product
+
+    data = str(callback_query.get("data") or "")
+    parts = data.split(":", 2)
+    if len(parts) == 3 and parts[1] in ("ok", "no"):
+        await handle_channel_sync_callback(
+            callback_query,
+            db=db,
+            telegram=telegram,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+        )
+        return
+
+    callback_id = str(callback_query.get("id") or "")
+    user_id = (callback_query.get("from") or {}).get("id")
+    message = callback_query.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id") or user_id
+
+    await safe_answer_callback(telegram, callback_id)
+    if len(parts) != 3 or not isinstance(user_id, int) or isinstance(user_id, bool):
+        return
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
+    shop = await db_port.get_shop_by_owner(user_id)
+    if not shop or shop.get("status") == "setup":
+        return
+
+    importer = BatchImporter(telegram, db_port, vec_port, parse_product)
+    await importer.on_callback(shop, chat_id, data)

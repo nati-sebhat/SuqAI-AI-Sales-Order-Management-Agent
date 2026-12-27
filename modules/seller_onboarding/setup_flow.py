@@ -155,3 +155,61 @@ class SetupFlow:
     async def link(self, shop):
         me = await self.tg.get_me()
         return f"https://t.me/{me['username']}?start=shop_{shop['shop_id']}"
+
+
+async def handle_onboarding_message(
+    user_id: int,
+    message: dict,
+    *,
+    db,
+    telegram,
+    settings=None,
+    vector_store=None,
+    embed_fn=None,
+) -> None:
+    """Router entrypoint for seller onboarding /start and setup-step messages."""
+    from .bridge import build_ports
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
+    flow = SetupFlow(telegram, db_port, vec_port)
+    chat_id = (message.get("chat") or {}).get("id") or user_id
+    raw_text = str(message.get("text") or "").strip()
+    first_word = raw_text.split(None, 1)[0].split("@", 1)[0].lower() if raw_text else ""
+
+    if first_word == "/start":
+        await flow.start(user_id, chat_id)
+        return
+
+    shop = await db_port.get_shop_by_owner(user_id)
+    if shop and shop.get("status") == "setup":
+        await flow.on_message(shop, chat_id, message)
+        return
+
+    await flow.start(user_id, chat_id)
+
+
+async def handle_onboarding_callback(
+    callback_query: dict,
+    *,
+    db,
+    telegram,
+    settings=None,
+    vector_store=None,
+    embed_fn=None,
+) -> None:
+    """Callback entrypoint for onb: inline buttons."""
+    from .bridge import build_ports, safe_answer_callback
+
+    callback_id = str(callback_query.get("id") or "")
+    data = str(callback_query.get("data") or "")
+    user_id = (callback_query.get("from") or {}).get("id")
+    message = callback_query.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id") or user_id
+
+    await safe_answer_callback(telegram, callback_id)
+    if not isinstance(user_id, int) or isinstance(user_id, bool) or not data.startswith("onb:"):
+        return
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
+    flow = SetupFlow(telegram, db_port, vec_port)
+    await flow.on_callback(user_id, chat_id, data)

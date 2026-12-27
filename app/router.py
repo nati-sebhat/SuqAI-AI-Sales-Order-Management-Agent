@@ -23,6 +23,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from adapters.dynamodb import DynamoDBAdapter
@@ -256,6 +257,20 @@ async def _invoke_route_handler(
     return {"status": "ok", "route": route_key}
 
 
+def _format_price(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+        if not dec.is_finite():
+            return str(value)
+    except (TypeError, ValueError, InvalidOperation):
+        return str(value)
+    if dec == dec.to_integral_value():
+        return f"{int(dec):,}"
+    return f"{dec:,.2f}"
+
+
 async def _handle_buyer_start_deep_link(
     *,
     shop_id: str,
@@ -292,7 +307,7 @@ async def _handle_buyer_start_deep_link(
             name = str(product.get("name") or product_id)
             price = product.get("price")
             if price is not None:
-                lines.append(f"Selected item: {name} — {price} {currency}")
+                lines.append(f"Selected item: {name} — {_format_price(price)} {currency}")
             else:
                 lines.append(f"Selected item: {name}")
 
@@ -440,6 +455,18 @@ async def route_update(
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
             )
+        if seller_shop.get("status") == "setup":
+            return await _invoke_route_handler(
+                "onboarding",
+                sender_id,
+                message,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Seller onboarding wizard is not available yet.",
+            )
         if command == "/stock":
             return await _invoke_route_handler(
                 "stock_menu",
@@ -452,6 +479,22 @@ async def route_update(
                 notify_chat_id=sender_id,
                 unimplemented_text="The /stock quick-editor is not available yet.",
             )
+        if (
+            session.get("pending_stock_product_id")
+            and text
+            and not _is_forwarded(message)
+            and not _is_import_document(message)
+        ):
+            from modules.seller_ops.stock_menu import handle_stock_text_input
+
+            if await handle_stock_text_input(
+                seller_shop_id,
+                sender_id,
+                text,
+                db=db,
+                telegram=telegram,
+            ):
+                return {"status": "ok", "route": "stock_set_input"}
         if _is_import_document(message):
             return await _invoke_route_handler(
                 "batch_json",
@@ -478,6 +521,17 @@ async def route_update(
                 notify_chat_id=sender_id,
                 unimplemented_text="Forwarded batch import is not available yet.",
             )
+        if text and not command:
+            from modules.seller_onboarding.bridge import handle_import_text_edit
+
+            if await handle_import_text_edit(
+                seller_shop_id,
+                sender_id,
+                text,
+                db=db,
+                telegram=telegram,
+            ):
+                return {"status": "ok", "route": "batch_edit"}
         if session.get("mode") == "handoff":
             return await _invoke_route_handler(
                 "handoff_relay",
