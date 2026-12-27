@@ -256,3 +256,36 @@ def test_invalid_callback_and_seller_without_active_handoff() -> None:
         )
     )
     assert "No active buyer handoff" in tg.send_message.call_args.args[1]
+
+
+def test_amharic_handoff_text_is_relayed_without_translation() -> None:
+    db, tg, settings, _ = _make_fakes()
+    amharic_reason = "የብዙ አውድ ክፍያ ስምምነት እፈልጋለሁ"
+    amharic_message = "እባክዎ ለ20 ክፍሎች ቅናሽ ይስጡኝ"
+
+    asyncio.run(
+        handoff_to_human(
+            "shop_a",
+            BUYER_ID,
+            amharic_reason,
+            db=db,
+            telegram=tg,
+            settings=settings,
+        )
+    )
+    tg.send_message.reset_mock()
+
+    asyncio.run(
+        relay_handoff_message(
+            "shop_a",
+            BUYER_ID,
+            {"text": amharic_message},
+            db=db,
+            telegram=tg,
+            settings=settings,
+        )
+    )
+
+    relayed = tg.send_message.call_args.args[1]
+    assert amharic_message in relayed
+    assert any("\u1200" <= char <= "\u137F" for char in relayed)

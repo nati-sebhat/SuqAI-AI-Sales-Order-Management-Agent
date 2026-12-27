@@ -110,6 +110,7 @@ def search_products(
     shop_id: str,
     query: str,
     top_k: int = 5,
+    in_stock_only: bool = False,
     *,
     db: DynamoDBAdapter | None = None,
     vector_store: S3VectorAdapter | None = None,
@@ -122,6 +123,8 @@ def search_products(
         return []
     if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
         return []
+    if not isinstance(in_stock_only, bool):
+        in_stock_only = False
 
     clean_shop_id = shop_id.strip()
     clean_query = query.strip()
@@ -172,7 +175,12 @@ def search_products(
             if price is None:
                 continue
 
-            stock_qty = int(product.get("stock_qty", 0))
+            try:
+                stock_qty = max(0, int(product.get("stock_qty", 0)))
+            except (TypeError, ValueError):
+                stock_qty = 0
+            if in_stock_only and stock_qty <= 0:
+                continue
             results.append(
                 {
                     "type": "product",
@@ -188,6 +196,8 @@ def search_products(
                 }
             )
         else:
+            if in_stock_only:
+                continue
             chunk_text = str(chunk.get("text", "")).strip()
             if chunk_text:
                 results.append(

@@ -76,6 +76,134 @@ def test_search_products_handles_no_results_and_empty_query() -> None:
     assert search_products("shop_1", "laptop", db=db, vector_store=vs, bedrock=bedrock) == []
 
 
+def test_search_products_normal_mode_returns_policy_chunks() -> None:
+    db, _ = _make_mock_db()
+    bedrock = MagicMock()
+    bedrock.embed_text.return_value = [0.1, 0.2]
+    vs = MagicMock()
+    vs.search.return_value = [
+        {"text": "Delivery to Bole is 150 ETB.", "section": "delivery", "score": 0.81},
+    ]
+
+    results = search_products("shop_1", "delivery", db=db, vector_store=vs, bedrock=bedrock)
+
+    assert len(results) == 1
+    assert results[0]["type"] == "policy"
+    assert results[0]["text"] == "Delivery to Bole is 150 ETB."
+
+
+def test_search_products_in_stock_only_excludes_policy_chunks() -> None:
+    db, _ = _make_mock_db()
+    db.get_product.return_value = {
+        "shop_id": "shop_1",
+        "product_id": "p1",
+        "name": "USB-C Adapter",
+        "price": Decimal("750"),
+        "stock_qty": 3,
+        "is_active": True,
+    }
+    bedrock = MagicMock()
+    bedrock.embed_text.return_value = [0.1, 0.2]
+    vs = MagicMock()
+    vs.search.return_value = [
+        {"product_id": "p1", "score": 0.93},
+        {"text": "Returns are accepted within 7 days.", "section": "returns", "score": 0.81},
+    ]
+
+    results = search_products(
+        "shop_1",
+        "USB-C adapter",
+        in_stock_only=True,
+        db=db,
+        vector_store=vs,
+        bedrock=bedrock,
+    )
+
+    assert [item["type"] for item in results] == ["product"]
+    assert results[0]["product_id"] == "p1"
+
+
+def test_search_products_in_stock_only_filters_live_stock() -> None:
+    db, _ = _make_mock_db()
+    db.get_product.side_effect = lambda shop_id, product_id: {
+        "shop_id": "shop_1",
+        "product_id": "p_out",
+        "name": "USB-C Hub Pro",
+        "price": Decimal("1200"),
+        "stock_qty": 0,
+        "is_active": True,
+    } if product_id == "p_out" else {
+        "shop_id": "shop_1",
+        "product_id": "p_alt",
+        "name": "USB-C Adapter",
+        "price": Decimal("750"),
+        "stock_qty": 3,
+        "is_active": True,
+    }
+    bedrock = MagicMock()
+    bedrock.embed_text.return_value = [0.1, 0.2]
+    vs = MagicMock()
+    vs.search.return_value = [
+        {"product_id": "p_out", "score": 0.99},
+        {"product_id": "p_alt", "score": 0.93},
+    ]
+
+    default_results = search_products("shop_1", "USB-C", db=db, vector_store=vs, bedrock=bedrock)
+    in_stock_results = search_products(
+        "shop_1",
+        "USB-C",
+        in_stock_only=True,
+        db=db,
+        vector_store=vs,
+        bedrock=bedrock,
+    )
+
+    assert {item["product_id"] for item in default_results if item["type"] == "product"} == {
+        "p_out",
+        "p_alt",
+    }
+    assert [item["product_id"] for item in in_stock_results] == ["p_alt"]
+    assert in_stock_results[0]["price"] == "750"
+    assert in_stock_results[0]["stock_qty"] == 3
+
+
+def test_search_products_in_stock_only_rejects_inactive_and_invalid_price() -> None:
+    db, _ = _make_mock_db()
+    db.get_product.side_effect = lambda shop_id, product_id: {
+        "shop_id": "shop_1",
+        "product_id": "p_inactive",
+        "name": "Inactive Hub",
+        "price": Decimal("500"),
+        "stock_qty": 5,
+        "is_active": False,
+    } if product_id == "p_inactive" else {
+        "shop_id": "shop_1",
+        "product_id": "p_bad_price",
+        "name": "Unpriced Hub",
+        "price": None,
+        "stock_qty": 5,
+        "is_active": True,
+    }
+    bedrock = MagicMock()
+    bedrock.embed_text.return_value = [0.1, 0.2]
+    vs = MagicMock()
+    vs.search.return_value = [
+        {"product_id": "p_inactive", "score": 0.99},
+        {"product_id": "p_bad_price", "score": 0.93},
+    ]
+
+    results = search_products(
+        "shop_1",
+        "hub",
+        in_stock_only=True,
+        db=db,
+        vector_store=vs,
+        bedrock=bedrock,
+    )
+
+    assert results == []
+
+
 def test_check_stock_available_and_unavailable() -> None:
     db, _ = _make_mock_db()
     db.get_product.return_value = {
