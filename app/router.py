@@ -11,6 +11,7 @@ Route handler keys (for optional dependency injection / tests):
   - "handoff_relay"   -> modules.customer_agent.handoff.relay_handoff_message
   - "receipt"         -> modules.payments.receipt_handler.handle_receipt_submission
   - "buyer_orders"    -> modules.orders.fulfillment.handle_buyer_orders_command
+  - "checkout"        -> modules.orders.checkout.start_checkout
   - "customer_agent"  -> modules.customer_agent.agent.run_customer_agent
 """
 
@@ -57,6 +58,7 @@ _ROUTE_TARGETS: dict[str, tuple[str, str]] = {
     "handoff_relay": ("modules.customer_agent.handoff", "relay_handoff_message"),
     "receipt": ("modules.payments.receipt_handler", "handle_receipt_submission"),
     "buyer_orders": ("modules.orders.fulfillment", "handle_buyer_orders_command"),
+    "checkout": ("modules.orders.checkout", "start_checkout"),
     "customer_agent": ("modules.customer_agent.agent", "run_customer_agent"),
 }
 
@@ -665,6 +667,23 @@ async def route_update(
             unimplemented_text="Order tracking is not available yet.",
         )
 
+    # e2) Buyer /checkout command (exempt from daily AI cap)
+    if command == "/checkout":
+        return await _invoke_route_handler(
+            "checkout",
+            active_shop_id,
+            sender_id,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Checkout is not available yet.",
+        )
+
     # f) Active human handoff relay (exempt from daily AI cap)
     conv_state = db.get_conversation_state(active_shop_id, sender_id)
     if isinstance(conv_state, dict) and conv_state.get("mode") == "handoff":
@@ -683,6 +702,23 @@ async def route_update(
             notify_chat_id=sender_id,
             unimplemented_text="Your message couldn't be relayed right now.",
         )
+
+    # f2) Active guided checkout step (zero-LLM; runs before receipt keyword matching)
+    if (
+        isinstance(conv_state, dict)
+        and isinstance(conv_state.get("checkout"), dict)
+        and conv_state["checkout"].get("step")
+    ):
+        from modules.orders.checkout import handle_checkout_message
+
+        if await handle_checkout_message(
+            active_shop_id,
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+        ):
+            return {"status": "ok", "route": "checkout_step"}
 
     # g) Receipt photo or transaction reference for awaiting_payment orders (exempt from AI cap)
     if _looks_like_receipt(message, text):
