@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.models import CartItem, Order
 from app.telegram_client import TelegramAPIError
+from modules.orders.fulfillment import send_seller_order_card
 
 if TYPE_CHECKING:
     from adapters.dynamodb import DynamoDBAdapter
@@ -149,7 +150,17 @@ def _rollback_reservations(
                 item.qty,
             )
 
-
+def _payment_instructions(shop: dict[str, Any] | None) -> str:
+    """List the shop's receiving accounts so the buyer knows where to pay."""
+    lines = []
+    for account in (shop or {}).get("payment_accounts") or []:
+        lines.append(
+            f"- {account.get('provider')}: {account.get('account_number')} "
+            f"({account.get('account_holder_name')})"
+        )
+    if not lines:
+        return "Ask the seller where to pay."
+    return "Pay to:\n" + "\n".join(lines)
 # ---------------------------------------------------------------------------
 # 3. Confirm order
 # ---------------------------------------------------------------------------
@@ -220,8 +231,15 @@ async def confirm_order_and_reserve_stock(
         await telegram.send_message(
             buyer_telegram_id,
             f"Order {order.order_id} placed. Total: {total_amount} ETB.\n"
-            "Please pay and send your receipt photo or transaction reference here.",
+            f"{_payment_instructions(db.get_shop(shop_id))}\n"
+            "After paying, send your receipt photo or transaction reference here.",
         )
+        try:
+            await send_seller_order_card(shop_id, order.order_id, db=db, telegram=telegram)
+        except Exception:
+            # The order is already saved; a failed notice must not undo it.
+            logger.exception("Could not notify seller about order %s", order.order_id)
+        
 
 
 # ---------------------------------------------------------------------------

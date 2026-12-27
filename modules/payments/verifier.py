@@ -256,6 +256,15 @@ async def _finalize_paid_order(
         )
     return True
 
+def _can_resubmit(old: dict[str, Any] | None, order: Order) -> bool:
+    """A rejected reference may be sent again, but only for the same order and buyer."""
+    return (
+        old is not None
+        and old.get("status") == "rejected"
+        and old.get("shop_id") == order.shop_id
+        and old.get("order_id") == order.order_id
+        and _coerce_int(old.get("buyer_telegram_id")) == order.buyer_telegram_id
+    )
 
 async def verify_and_route_payment(
     order: Order,
@@ -294,7 +303,8 @@ async def verify_and_route_payment(
     # so it is keyed under UNKNOWN instead of skipping the duplicate guard.
     dedup_provider = provider_norm or ("UNKNOWN" if tx_ref_norm else "")
     has_ref = bool(dedup_provider and tx_ref_norm)
-    provider_ref_key: str | None = f"{dedup_provider}#{tx_ref_norm}" if has_ref else None
+        # Keyed by the reference alone: a buyer can leave out or change the provider name.
+    provider_ref_key: str | None = f"REF#{tx_ref_norm}" if has_ref else None
 
     # 1. Global duplicate reference guard BEFORE changing order state
     if has_ref:
@@ -318,11 +328,19 @@ async def verify_and_route_payment(
         if extraction.receiver_name:
             payment_item["receiver_name"] = str(extraction.receiver_name).strip()
 
-        is_unique = db.put_payment_if_unique(dedup_provider, tx_ref_norm, payment_item)
-        if not is_unique:
+        is_unique = db.put_payment_if_unique("REF", tx_ref_norm, payment_item)
+        if not is_unique and _can_resubmit(db.get_payment(provider_ref_key), order):
+            db.update_payment_status(provider_ref_key, "pending_review")
+        elif not is_unique:
+            if owner_id is not None:
+                await telegram.send_message(
+                    owner_id,
+                    f"Warning: the buyer of order {order.order_id} sent an already used "
+                    f"reference ({tx_ref_norm}). It was rejected.",
+                )
             await telegram.send_message(
                 order.buyer_telegram_id,
-                f"This transaction reference ({dedup_provider} / {tx_ref_norm}) has already been used. "
+                f"This transaction reference ({tx_ref_norm}) has already been used. "
                 "Please send a new valid payment receipt.",
             )
             return {
