@@ -226,7 +226,96 @@ class DynamoDBAdapter:
                 ":now": now_iso,
             },
         )
+        
+    def set_stock_qty(self, shop_id: str, product_id: str, qty: int) -> dict[str, Any]:
+        """Atomically set stock_qty on an existing product and return updated attributes."""
+        if isinstance(qty, bool) or qty < 0:
+            raise ValueError("qty must be a non-negative integer.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        resp = self._table("Products").update_item(
+            Key={"shop_id": shop_id, "product_id": product_id},
+            UpdateExpression="SET stock_qty = :qty, updated_at = :now",
+            ConditionExpression="attribute_exists(product_id)",
+            ExpressionAttributeValues={":qty": int(qty), ":now": now_iso},
+            ReturnValues="ALL_NEW",
+        )
+        return resp["Attributes"]
 
+    def create_pending_action_if_absent(self, action_data: dict[str, Any]) -> bool:
+        """Conditionally put a PendingActions record; return False if action_id exists."""
+        item = self._prepare_item(action_data)
+        if not item.get("action_id"):
+            raise ValueError("action_data must include a non-empty 'action_id'.")
+        item["sk"] = "METADATA"
+        item.setdefault("ttl", int(time.time()) + self._PENDING_ACTION_TTL_SECONDS)
+        try:
+            self._table("PendingActions").put_item(
+                Item=item,
+                ConditionExpression="attribute_not_exists(action_id)",
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def append_pending_item(self, action_id: str, item: dict[str, Any]) -> dict[str, Any]:
+        """Atomically append an item to PendingActions.items and return the updated record."""
+        clean_item = self._sanitize_value(item)
+        resp = self._table("PendingActions").update_item(
+            Key={"action_id": action_id, "sk": "METADATA"},
+            UpdateExpression="SET #items = list_append(if_not_exists(#items, :empty), :new_items)",
+            ConditionExpression="attribute_exists(action_id)",
+            ExpressionAttributeNames={"#items": "items"},
+            ExpressionAttributeValues={":empty": [], ":new_items": [clean_item]},
+            ReturnValues="ALL_NEW",
+        )
+        updated = dict(resp["Attributes"])
+        updated.pop("sk", None)
+        return updated
+
+    def update_pending_action(self, action_id: str, fields: dict[str, Any]) -> None:
+        """Update only the given fields on an existing PendingActions record."""
+        names: dict[str, str] = {}
+        values: dict[str, Any] = {}
+        assignments: list[str] = []
+        for idx, (key, val) in enumerate(fields.items()):
+            if key in ("action_id", "sk"):
+                continue
+            names[f"#f{idx}"] = key
+            values[f":v{idx}"] = self._sanitize_value(val)
+            assignments.append(f"#f{idx} = :v{idx}")
+        if not assignments:
+            return
+        try:
+            self._table("PendingActions").update_item(
+                Key={"action_id": action_id, "sk": "METADATA"},
+                UpdateExpression="SET " + ", ".join(assignments),
+                ConditionExpression="attribute_exists(action_id)",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return
+            raise
+
+    def pop_pending_action(self, action_id: str) -> dict[str, Any] | None:
+        """Atomically delete a PendingActions record and return its previous attributes."""
+        resp = self._table("PendingActions").delete_item(
+            Key={"action_id": action_id, "sk": "METADATA"},
+            ReturnValues="ALL_OLD",
+        )
+        old = resp.get("Attributes")
+        if not old:
+            return None
+        ttl = old.get("ttl")
+        if ttl is not None and int(ttl) <= int(time.time()):
+            return None
+        old.pop("sk", None)
+        return old
+
+    
     def get_conversation_state(
         self,
         shop_id: str,
@@ -285,7 +374,95 @@ class DynamoDBAdapter:
         self._table("PendingActions").delete_item(
             Key={"action_id": action_id, "sk": "METADATA"}
         )
+    def set_stock_qty(self, shop_id: str, product_id: str, qty: int) -> dict[str, Any]:
+        """Atomically set stock_qty on an existing product and return updated attributes."""
+        if isinstance(qty, bool) or qty < 0:
+            raise ValueError("qty must be a non-negative integer.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        resp = self._table("Products").update_item(
+            Key={"shop_id": shop_id, "product_id": product_id},
+            UpdateExpression="SET stock_qty = :qty, updated_at = :now",
+            ConditionExpression="attribute_exists(product_id)",
+            ExpressionAttributeValues={":qty": int(qty), ":now": now_iso},
+            ReturnValues="ALL_NEW",
+        )
+        return resp["Attributes"]
 
+    def create_pending_action_if_absent(self, action_data: dict[str, Any]) -> bool:
+        """Conditionally put a PendingActions record; return False if action_id exists."""
+        item = self._prepare_item(action_data)
+        if not item.get("action_id"):
+            raise ValueError("action_data must include a non-empty 'action_id'.")
+        item["sk"] = "METADATA"
+        item.setdefault("ttl", int(time.time()) + self._PENDING_ACTION_TTL_SECONDS)
+        try:
+            self._table("PendingActions").put_item(
+                Item=item,
+                ConditionExpression="attribute_not_exists(action_id)",
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def append_pending_item(self, action_id: str, item: dict[str, Any]) -> dict[str, Any]:
+        """Atomically append an item to PendingActions.items and return the updated record."""
+        clean_item = self._sanitize_value(item)
+        resp = self._table("PendingActions").update_item(
+            Key={"action_id": action_id, "sk": "METADATA"},
+            UpdateExpression="SET #items = list_append(if_not_exists(#items, :empty), :new_items)",
+            ConditionExpression="attribute_exists(action_id)",
+            ExpressionAttributeNames={"#items": "items"},
+            ExpressionAttributeValues={":empty": [], ":new_items": [clean_item]},
+            ReturnValues="ALL_NEW",
+        )
+        updated = dict(resp["Attributes"])
+        updated.pop("sk", None)
+        return updated
+
+    def update_pending_action(self, action_id: str, fields: dict[str, Any]) -> None:
+        """Update only the given fields on an existing PendingActions record."""
+        names: dict[str, str] = {}
+        values: dict[str, Any] = {}
+        assignments: list[str] = []
+        for idx, (key, val) in enumerate(fields.items()):
+            if key in ("action_id", "sk"):
+                continue
+            names[f"#f{idx}"] = key
+            values[f":v{idx}"] = self._sanitize_value(val)
+            assignments.append(f"#f{idx} = :v{idx}")
+        if not assignments:
+            return
+        try:
+            self._table("PendingActions").update_item(
+                Key={"action_id": action_id, "sk": "METADATA"},
+                UpdateExpression="SET " + ", ".join(assignments),
+                ConditionExpression="attribute_exists(action_id)",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return
+            raise
+
+    def pop_pending_action(self, action_id: str) -> dict[str, Any] | None:
+        """Atomically delete a PendingActions record and return its previous attributes."""
+        resp = self._table("PendingActions").delete_item(
+            Key={"action_id": action_id, "sk": "METADATA"},
+            ReturnValues="ALL_OLD",
+        )
+        old = resp.get("Attributes")
+        if not old:
+            return None
+        ttl = old.get("ttl")
+        if ttl is not None and int(ttl) <= int(time.time()):
+            return None
+        old.pop("sk", None)
+        return old
+
+    
     def put_order(self, order_data: dict[str, Any]) -> None:
         """Persist an Order record (Decimal totals) in Orders."""
         item = self._prepare_item(order_data)

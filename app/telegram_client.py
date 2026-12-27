@@ -83,6 +83,13 @@ class TelegramClient:
             self._cached_username = str(username)
         return self._cached_username
 
+    async def get_chat(self, chat_id: int | str) -> dict[str, Any]:
+        """Fetch metadata for a user, group, or channel."""
+        result = await self._post("getChat", {"chat_id": chat_id})
+        if not isinstance(result, dict):
+            raise TelegramAPIError("Telegram API getChat returned unexpected result.")
+        return result
+
     async def get_chat_member(self, chat_id: int | str, user_id: int) -> dict[str, Any]:
         """Fetch a user's or bot's membership status in a channel or group."""
         result = await self._post(
