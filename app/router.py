@@ -11,6 +11,7 @@ Route handler keys (for optional dependency injection / tests):
   - "handoff_relay"   -> modules.customer_agent.handoff.relay_handoff_message
   - "receipt"         -> modules.payments.receipt_handler.handle_receipt_submission
   - "buyer_orders"    -> modules.orders.fulfillment.handle_buyer_orders_command
+  - "checkout"        -> modules.orders.checkout.start_checkout
   - "customer_agent"  -> modules.customer_agent.agent.run_customer_agent
 """
 
@@ -57,6 +58,7 @@ _ROUTE_TARGETS: dict[str, tuple[str, str]] = {
     "handoff_relay": ("modules.customer_agent.handoff", "relay_handoff_message"),
     "receipt": ("modules.payments.receipt_handler", "handle_receipt_submission"),
     "buyer_orders": ("modules.orders.fulfillment", "handle_buyer_orders_command"),
+    "checkout": ("modules.orders.checkout", "start_checkout"),
     "customer_agent": ("modules.customer_agent.agent", "run_customer_agent"),
 }
 
@@ -201,6 +203,9 @@ def _select_handler_kwargs(
     db: DynamoDBAdapter,
     telegram: TelegramClient,
     settings: Settings,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Any | None = None,
 ) -> dict[str, Any]:
     params = inspect.signature(handler).parameters
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -209,8 +214,19 @@ def _select_handler_kwargs(
         for name, p in params.items()
         if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
-    candidates = {"db": db, "telegram": telegram, "settings": settings}
-    return {k: v for k, v in candidates.items() if has_var_kw or k in allowed}
+    candidates = {
+        "db": db,
+        "telegram": telegram,
+        "settings": settings,
+        "bedrock": bedrock,
+        "vector_store": vector_store,
+        "embed_fn": embed_fn,
+    }
+    return {
+        k: v
+        for k, v in candidates.items()
+        if v is not None and (has_var_kw or k in allowed)
+    }
 
 
 def _resolve_handler(
@@ -233,6 +249,9 @@ async def _invoke_route_handler(
     db: DynamoDBAdapter,
     telegram: TelegramClient,
     settings: Settings,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Any | None = None,
     handlers: Mapping[str, RouteHandler] | None = None,
     notify_chat_id: int | None = None,
     unimplemented_text: str | None = None,
@@ -240,7 +259,15 @@ async def _invoke_route_handler(
     module_name, _ = _ROUTE_TARGETS[route_key]
     try:
         handler = _resolve_handler(route_key, handlers)
-        kwargs = _select_handler_kwargs(handler, db=db, telegram=telegram, settings=settings)
+        kwargs = _select_handler_kwargs(
+            handler,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+        )
         await handler(*args, **kwargs)
     except NotImplementedError:
         logger.info("Handler for route '%s' is not implemented yet.", route_key)
@@ -330,6 +357,9 @@ async def route_update(
     db: DynamoDBAdapter,
     telegram: TelegramClient,
     *,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Any | None = None,
     handlers: Mapping[str, RouteHandler] | None = None,
 ) -> dict[str, Any]:
     """Process one Telegram Update payload with ProcessedUpdates idempotency."""
@@ -348,6 +378,9 @@ async def route_update(
             telegram,
             db=db,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
         )
         return {"status": result.get("status", "ok"), "route": "callback_query"}
 
@@ -363,6 +396,9 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
         )
         result["edited"] = is_edited
@@ -451,6 +487,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
@@ -463,6 +502,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
@@ -475,6 +517,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="The /stock quick-editor is not available yet.",
@@ -504,6 +549,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Catalog JSON import is not available yet.",
@@ -517,6 +565,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Forwarded batch import is not available yet.",
@@ -541,6 +592,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Human handoff relay is not available yet.",
@@ -553,6 +607,9 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Seller assistant is not available yet. Try /stock or /testbuyer.",
@@ -567,6 +624,9 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Welcome to SuqAI! Open a shop link to browse products, or check back soon to register your shop.",
@@ -581,6 +641,9 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Open a shop's Telegram link to browse products, or send /start to set up your own shop.",
@@ -596,9 +659,29 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Order tracking is not available yet.",
+        )
+
+    # e2) Buyer /checkout command (exempt from daily AI cap)
+    if command == "/checkout":
+        return await _invoke_route_handler(
+            "checkout",
+            active_shop_id,
+            sender_id,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Checkout is not available yet.",
         )
 
     # f) Active human handoff relay (exempt from daily AI cap)
@@ -612,10 +695,30 @@ async def route_update(
             db=db,
             telegram=telegram,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Your message couldn't be relayed right now.",
         )
+
+    # f2) Active guided checkout step (zero-LLM; runs before receipt keyword matching)
+    if (
+        isinstance(conv_state, dict)
+        and isinstance(conv_state.get("checkout"), dict)
+        and conv_state["checkout"].get("step")
+    ):
+        from modules.orders.checkout import handle_checkout_message
+
+        if await handle_checkout_message(
+            active_shop_id,
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+        ):
+            return {"status": "ok", "route": "checkout_step"}
 
     # g) Receipt photo or transaction reference for awaiting_payment orders (exempt from AI cap)
     if _looks_like_receipt(message, text):
@@ -629,6 +732,9 @@ async def route_update(
                 db=db,
                 telegram=telegram,
                 settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Receipt verification is not available yet.",
@@ -650,6 +756,9 @@ async def route_update(
         db=db,
         telegram=telegram,
         settings=settings,
+        bedrock=bedrock,
+        vector_store=vector_store,
+        embed_fn=embed_fn,
         handlers=handlers,
         notify_chat_id=sender_id,
         unimplemented_text="Automated sales replies are not available yet.",

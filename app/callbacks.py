@@ -38,6 +38,8 @@ CALLBACK_ROUTES: dict[str, tuple[str, str]] = {
     "ing:": ("modules.seller_onboarding.batch_importer", "handle_import_callback"),
     "cust:": ("modules.customer_agent.handoff", "handle_customer_callback"),
     "stk:": ("modules.seller_ops.stock_menu", "handle_stock_callback"),
+    "ord:confirm:": ("modules.orders.checkout", "handle_checkout_callback"),
+    "ord:cocancel:": ("modules.orders.checkout", "handle_checkout_callback"),
     "ord:": ("modules.orders.fulfillment", "handle_order_callback"),
     "pay:": ("modules.payments.verifier", "handle_payment_callback"),
     "ops:": ("modules.seller_ops.agent", "handle_seller_ops_callback"),
@@ -61,6 +63,9 @@ def _select_handler_kwargs(
     telegram: TelegramClient,
     db: DynamoDBAdapter | None,
     settings: Settings | None,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
 ) -> dict[str, Any]:
     sig = inspect.signature(handler)
     params = sig.parameters
@@ -75,6 +80,9 @@ def _select_handler_kwargs(
         "telegram": telegram,
         "db": db,
         "settings": settings,
+        "bedrock": bedrock,
+        "vector_store": vector_store,
+        "embed_fn": embed_fn,
     }
     selected: dict[str, Any] = {}
     for key, value in candidates.items():
@@ -110,6 +118,9 @@ async def dispatch_callback(
     *,
     db: DynamoDBAdapter | None = None,
     settings: Settings | None = None,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
     handlers: Mapping[str, CallbackHandler] | None = None,
 ) -> dict[str, Any]:
     """Route an incoming callback_query by its registered module prefix."""
@@ -141,6 +152,9 @@ async def dispatch_callback(
             telegram=telegram,
             db=db,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
         )
         await handler(callback_query, **kwargs)
     except NotImplementedError:

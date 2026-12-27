@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 from decimal import Decimal
 
 import pytest
@@ -101,3 +103,17 @@ def test_orders_command_offers_cancel():
     asyncio.run(f.handle_buyer_orders_command("s1", BUYER, db=FakeDB(), telegram=telegram))
     button = telegram.sent[0][2]["inline_keyboard"][0][0]
     assert f.parse_callback(button["callback_data"]) == (f.S.CANCELLED, "s1", "o1")
+
+def test_checkout_taps_are_forwarded(monkeypatch):
+    seen = []
+
+    async def handle(callback_query, **kwargs):
+        seen.append(callback_query["data"])
+
+    fake = types.ModuleType("modules.orders.checkout")
+    fake.is_checkout_callback = lambda data: data.startswith("ord:confirm:")
+    fake.handle_checkout_callback = handle
+    monkeypatch.setitem(sys.modules, "modules.orders.checkout", fake)
+
+    telegram = tap(FakeDB(), BUYER, "ord:confirm:abc")
+    assert seen == ["ord:confirm:abc"] and not telegram.sent

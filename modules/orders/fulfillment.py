@@ -151,6 +151,16 @@ async def handle_order_callback(
         except TelegramAPIError as exc:
             logger.debug("Could not answer callback: %s", exc)
 
+    # Checkout shares the ord: prefix. Forward its taps once checkout provides handlers.
+    try:
+        from modules.orders.checkout import handle_checkout_callback, is_checkout_callback
+    except ImportError:
+        pass
+    else:
+        if is_checkout_callback(str(callback_query.get("data", ""))):
+            await handle_checkout_callback(callback_query, db=db, telegram=telegram)
+            return
+
     try:
         new_status, shop_id, order_id = parse_callback(str(callback_query.get("data", "")))
     except ValueError:
