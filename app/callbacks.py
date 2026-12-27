@@ -38,6 +38,8 @@ CALLBACK_ROUTES: dict[str, tuple[str, str]] = {
     "ing:": ("modules.seller_onboarding.batch_importer", "handle_import_callback"),
     "cust:": ("modules.customer_agent.handoff", "handle_customer_callback"),
     "stk:": ("modules.seller_ops.stock_menu", "handle_stock_callback"),
+    "ord:confirm:": ("modules.orders.checkout", "handle_checkout_callback"),
+    "ord:cocancel:": ("modules.orders.checkout", "handle_checkout_callback"),
     "ord:": ("modules.orders.fulfillment", "handle_order_callback"),
     "pay:": ("modules.payments.verifier", "handle_payment_callback"),
     "ops:": ("modules.seller_ops.agent", "handle_seller_ops_callback"),
