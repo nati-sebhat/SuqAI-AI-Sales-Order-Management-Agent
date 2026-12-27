@@ -165,6 +165,198 @@ def test_amharic_customer_message_handled_cleanly() -> None:
     assert state_store[("shop_a", "1001")]["history"][0]["text"] == "ሰላም፣ ዩኤስቢ ሃብ አላችሁ?"
 
 
+def test_system_prompt_requires_consistent_language_and_verified_alternatives() -> None:
+    db, tg, bedrock, vs, settings, _ = _make_fakes()
+    bedrock.converse.return_value = _end_turn(
+        "This exact product is out of stock. I found no verified available alternative."
+    )
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("Is the USB-C Hub available?"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    system_text = bedrock.converse.call_args_list[0].kwargs["system_prompts"][0]["text"]
+    assert "same language" in system_text
+    assert "Use only that language" in system_text
+    assert "check_stock" in system_text
+    assert "search_products" in system_text
+    assert "in_stock_only=true" in system_text
+    assert "If the search returns no alternatives" in system_text
+    assert "do not invent a substitute" in system_text
+
+
+def test_amharic_product_question_with_search_and_stock() -> None:
+    db, tg, bedrock, vs, settings, _ = _make_fakes()
+    bedrock.converse.side_effect = [
+        _tool_use("tu_search", "search_products", {"query": "ዩኤስቢ ሃብ", "top_k": 3}),
+        _tool_use("tu_stock", "check_stock", {"product_id": "p1"}),
+        _end_turn("USB-C Hub በ950 ETB ይገኛል፣ አሁን 5 ክፍሎች አሉ።"),
+    ]
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("ዩኤስቢ ሃብ አለ?"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    sent = tg.send_message.call_args.args[1]
+    assert any("\u1200" <= char <= "\u137F" for char in sent)
+    assert "950 ETB" in sent
+
+
+def test_amharic_policy_question_uses_policy_tool() -> None:
+    db, tg, bedrock, vs, settings, _ = _make_fakes()
+    bedrock.converse.side_effect = [
+        _tool_use("tu_policy", "get_shop_policies", {"query": "የመመለስ ፖሊሲ"}),
+        _end_turn("የመመለሻ ፖሊሲው በ7 ቀናት ውስጥ መተካት ነው።"),
+    ]
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("የመመለስ ፖሊሲ ምንድን ነው?"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    assert "መተካት" in tg.send_message.call_args.args[1]
+
+
+def test_amharic_cart_operation_preserves_cart() -> None:
+    db, tg, bedrock, vs, settings, state_store = _make_fakes()
+    bedrock.converse.side_effect = [
+        _tool_use("tu_add", "add_to_cart", {"product_id": "p1", "qty": 2}),
+        _tool_use("tu_view", "view_cart", {}),
+        _end_turn("2 USB-C Hubs ወደ ጋሪዎ ታክለዋል። ድምር: 1900 ETB."),
+    ]
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("2 USB-C Hub ወደ ጋሪዬ ጨምር"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    saved = state_store[("shop_a", "1001")]
+    assert saved["cart"][0]["qty"] == 2
+    assert saved["history"][0]["text"] == "2 USB-C Hub ወደ ጋሪዬ ጨምር"
+
+
+def test_out_of_stock_check_then_in_stock_search_with_alternatives() -> None:
+    db, tg, bedrock, vs, settings, _ = _make_fakes()
+    db.get_product.side_effect = lambda shop_id, product_id: (
+        {
+            "shop_id": "shop_a",
+            "product_id": "p1",
+            "name": "USB-C Hub",
+            "price": Decimal("950"),
+            "stock_qty": 0,
+            "is_active": True,
+        }
+        if product_id == "p1"
+        else {
+            "shop_id": "shop_a",
+            "product_id": "p_alt",
+            "name": "USB-C Adapter",
+            "price": Decimal("750"),
+            "stock_qty": 3,
+            "is_active": True,
+        }
+        if shop_id == "shop_a"
+        else None
+    )
+    vs.search.return_value = [{"product_id": "p_alt", "score": 0.93}]
+    bedrock.converse.side_effect = [
+        _tool_use("tu_stock", "check_stock", {"product_id": "p1"}),
+        _tool_use("tu_search", "search_products", {"query": "USB-C Hub", "in_stock_only": True, "top_k": 3}),
+        _end_turn("USB-C Hub is out of stock. An available alternative is USB-C Adapter for 750 ETB."),
+    ]
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("Do you have a USB-C Hub?"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    second_result = bedrock.converse.call_args_list[1].kwargs["messages"][-1]["content"][0]["toolResult"]
+    third_result = bedrock.converse.call_args_list[2].kwargs["messages"][-1]["content"][0]["toolResult"]
+    assert third_result["content"][0]["json"]["results"][0]["product_id"] == "p_alt"
+    assert second_result["content"][0]["json"]["stock_qty"] == 0
+
+
+def test_out_of_stock_check_then_search_with_no_alternatives() -> None:
+    db, tg, bedrock, vs, settings, _ = _make_fakes()
+    db.get_product.side_effect = lambda shop_id, product_id: (
+        {
+            "shop_id": "shop_a",
+            "product_id": "p1",
+            "name": "USB-C Hub",
+            "price": Decimal("950"),
+            "stock_qty": 0,
+            "is_active": True,
+        }
+        if shop_id == "shop_a" and product_id == "p1"
+        else None
+    )
+    vs.search.return_value = []
+    bedrock.converse.side_effect = [
+        _tool_use("tu_stock", "check_stock", {"product_id": "p1"}),
+        _tool_use("tu_search", "search_products", {"query": "USB-C Hub", "in_stock_only": True, "top_k": 3}),
+        _end_turn("The USB-C Hub is out of stock, and no available alternative was found."),
+    ]
+
+    asyncio.run(
+        run_customer_agent(
+            "shop_a",
+            1001,
+            _text_msg("Do you have a USB-C Hub?"),
+            db=db,
+            telegram=tg,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vs,
+        )
+    )
+
+    search_result = bedrock.converse.call_args_list[2].kwargs["messages"][-1]["content"][0]["toolResult"]
+    assert search_result["content"][0]["json"]["results"] == []
+    assert "no available alternative" in tg.send_message.call_args.args[1].lower()
+
+
 def test_product_search_and_stock_check_tool_calls() -> None:
     db, tg, bedrock, vs, settings, _ = _make_fakes()
     bedrock.converse.side_effect = [
