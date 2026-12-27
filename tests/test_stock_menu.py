@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 from modules.seller_ops.stock_menu import (
+    _clear_pending_stock_edit,
     handle_stock_callback,
     handle_stock_text_input,
     show_stock_menu,
@@ -18,6 +19,7 @@ class FakeDB:
         self.products: dict[tuple[str, str], dict[str, Any]] = {}
         self.states: dict[tuple[str, int], dict[str, Any]] = {}
         self.restore_calls: list[tuple[str, str, int]] = []
+        self._state_revision = 0
 
     def get_shop(self, shop_id: str) -> dict[str, Any] | None:
         return self.shops.get(shop_id)
@@ -60,7 +62,23 @@ class FakeDB:
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
         key = (state_data["shop_id"], state_data["buyer_telegram_id"])
-        self.states[key] = dict(state_data)
+        saved = dict(state_data)
+        self._state_revision += 1
+        saved["state_revision"] = str(self._state_revision)
+        self.states[key] = saved
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        key = (state_data["shop_id"], state_data["buyer_telegram_id"])
+        current = self.states.get(key)
+        expected_revision = state_data.get("state_revision")
+        if current is None:
+            if expected_revision is not None:
+                return False
+        elif current.get("state_revision") != expected_revision:
+            return False
+        self.put_conversation_state(state_data)
+        return True
+
 
 
 class FakeTelegram:
@@ -157,6 +175,40 @@ def test_set_number_flow_and_validation() -> None:
     assert handled_ok is True
     assert db.get_product("shopA", "p1")["stock_qty"] == 12
     assert "pending_stock_product_id" not in (db.get_conversation_state("SYS#SESSION", 100) or {})
+
+
+def test_stale_pending_stock_cleanup_preserves_new_handoff_state() -> None:
+    db, _ = _seed()
+    initial = {
+        "shop_id": "SYS#SESSION",
+        "buyer_telegram_id": 100,
+        "mode": "bot",
+        "cart": [],
+        "history": [],
+        "pending_stock_product_id": "p1",
+        "pending_stock_shop_id": "shopA",
+        "pending_stock_expires_at": int(time.time()) + 300,
+    }
+    db.put_conversation_state(initial)
+    stale_session = db.get_conversation_state("SYS#SESSION", 100)
+
+    handoff_session = dict(stale_session)
+    handoff_session.update(
+        mode="handoff",
+        handoff_shop_id="shopA",
+        handoff_buyer_id=200,
+        handoff_session_id="a" * 32,
+    )
+    db.put_conversation_state(handoff_session)
+
+    _clear_pending_stock_edit(db, 100, stale_session)
+
+    saved = db.get_conversation_state("SYS#SESSION", 100)
+    assert saved["mode"] == "handoff"
+    assert saved["handoff_shop_id"] == "shopA"
+    assert saved["handoff_buyer_id"] == 200
+    assert saved["handoff_session_id"] == "a" * 32
+    assert "pending_stock_product_id" not in saved
 
 
 def test_expired_pending_and_cross_shop_blocked() -> None:

@@ -133,16 +133,20 @@ def _save_session(
     existing: dict[str, Any] | None = None,
     **updates: Any,
 ) -> dict[str, Any]:
-    state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-    state.setdefault("mode", "bot")
-    state.setdefault("cart", [])
-    state.setdefault("history", [])
-    state.update(updates)
-    state["shop_id"] = _SESSION_SHOP_ID
-    state["buyer_telegram_id"] = user_id
-    state["ttl"] = int(time.time()) + _SESSION_TTL_SECONDS
-    db.put_conversation_state(state)
-    return state
+    """Apply updates to the latest session, never persisting a caller's stale snapshot."""
+    for _ in range(_SESSION_SAVE_ATTEMPTS):
+        current = db.get_conversation_state(_SESSION_SHOP_ID, user_id)
+        state = dict(current) if isinstance(current, dict) else {}
+        state.setdefault("mode", "bot")
+        state.setdefault("cart", [])
+        state.setdefault("history", [])
+        state.update(updates)
+        state["shop_id"] = _SESSION_SHOP_ID
+        state["buyer_telegram_id"] = user_id
+        state["ttl"] = int(time.time()) + _SESSION_TTL_SECONDS
+        if db.put_conversation_state_if_unchanged(state):
+            return state
+    raise RuntimeError("Seller session changed repeatedly; retry the operation.")
 
 
 def _check_and_increment_daily_quota(
@@ -421,11 +425,88 @@ async def route_update(
     text = raw_text.strip() if isinstance(raw_text, str) else ""
     command, cmd_arg = _parse_command(text)
 
+    session = _load_session(db, sender_id)
+    if session.get("mode") == "handoff":
+        handoff_shop_id = session.get("handoff_shop_id")
+        handoff_shop = (
+            db.get_shop(handoff_shop_id)
+            if isinstance(handoff_shop_id, str) and handoff_shop_id.strip()
+            else None
+        )
+        handoff_owner_id = (
+            handoff_shop.get("owner_telegram_id")
+            if isinstance(handoff_shop, dict)
+            else None
+        )
+        raw_handoff_buyer_id = session.get("handoff_buyer_id")
+        try:
+            is_active_handoff_owner = (
+                not isinstance(handoff_owner_id, bool)
+                and not isinstance(raw_handoff_buyer_id, bool)
+                and int(handoff_owner_id) == sender_id
+                and int(raw_handoff_buyer_id) > 0
+            )
+        except (TypeError, ValueError):
+            is_active_handoff_owner = False
+
+        if not is_active_handoff_owner:
+            logger.warning(
+                "Seller handoff session has an invalid shop or buyer: owner=%s shop_id=%s",
+                sender_id,
+                handoff_shop_id,
+            )
+            await telegram.send_message(
+                sender_id,
+                "The active handoff session could not be verified. Please contact support.",
+            )
+            return {"status": "ignored", "reason": "invalid_handoff_session"}
+
+        return await _invoke_route_handler(
+            "handoff_relay",
+            handoff_shop_id,
+            sender_id,
+            message,
+            db=db,
+            telegram=telegram,
+            settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+            handlers=handlers,
+            notify_chat_id=sender_id,
+            unimplemented_text="Human handoff relay is not available yet.",
+        )
+
     seller_shop = db.get_shop_by_owner(sender_id)
     is_seller = isinstance(seller_shop, dict) and bool(seller_shop.get("shop_id"))
     seller_shop_id = str(seller_shop["shop_id"]) if is_seller else ""
-    session = _load_session(db, sender_id)
     testbuyer_mode = bool(session.get("testbuyer_mode", False))
+    active_shop_id = session.get("active_shop_id")
+    conv_state = None
+    if (
+        (not is_seller or testbuyer_mode)
+        and isinstance(active_shop_id, str)
+        and active_shop_id.strip()
+    ):
+        active_shop_id = active_shop_id.strip()
+        conv_state = db.get_conversation_state(active_shop_id, sender_id)
+        if isinstance(conv_state, dict) and conv_state.get("mode") == "handoff":
+            return await _invoke_route_handler(
+                "handoff_relay",
+                active_shop_id,
+                sender_id,
+                message,
+                db=db,
+                telegram=telegram,
+                settings=settings,
+                bedrock=bedrock,
+                vector_store=vector_store,
+                embed_fn=embed_fn,
+                handlers=handlers,
+                notify_chat_id=sender_id,
+                unimplemented_text="Your message couldn't be relayed right now.",
+            )
+
 
     # a) Seller /testbuyer toggle
     if command == "/testbuyer":
@@ -682,25 +763,6 @@ async def route_update(
             handlers=handlers,
             notify_chat_id=sender_id,
             unimplemented_text="Checkout is not available yet.",
-        )
-
-    # f) Active human handoff relay (exempt from daily AI cap)
-    conv_state = db.get_conversation_state(active_shop_id, sender_id)
-    if isinstance(conv_state, dict) and conv_state.get("mode") == "handoff":
-        return await _invoke_route_handler(
-            "handoff_relay",
-            active_shop_id,
-            sender_id,
-            message,
-            db=db,
-            telegram=telegram,
-            settings=settings,
-            bedrock=bedrock,
-            vector_store=vector_store,
-            embed_fn=embed_fn,
-            handlers=handlers,
-            notify_chat_id=sender_id,
-            unimplemented_text="Your message couldn't be relayed right now.",
         )
 
     # f2) Active guided checkout step (zero-LLM; runs before receipt keyword matching)

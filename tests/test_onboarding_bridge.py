@@ -21,6 +21,7 @@ class FakeDB:
         self.states: dict[tuple[str, int], dict[str, Any]] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self.seen_updates: set[int] = set()
+        self.state_revision = 0
 
     def mark_update_processed(self, update_id: int | str, ttl_seconds: int = 86400) -> bool:
         uid = int(update_id)
@@ -59,7 +60,23 @@ class FakeDB:
         return dict(row) if row else None
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
-        self.states[(state_data["shop_id"], state_data["buyer_telegram_id"])] = dict(state_data)
+        saved = dict(state_data)
+        self.state_revision += 1
+        saved["state_revision"] = str(self.state_revision)
+        self.states[(saved["shop_id"], saved["buyer_telegram_id"])] = saved
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        key = (state_data["shop_id"], state_data["buyer_telegram_id"])
+        current = self.states.get(key)
+        expected_revision = state_data.get("state_revision")
+        if current is None:
+            if expected_revision is not None:
+                return False
+        elif current.get("state_revision") != expected_revision:
+            return False
+        self.put_conversation_state(state_data)
+        return True
+
 
     def put_pending_action(self, action_data: dict[str, Any]) -> None:
         self.pending[str(action_data["action_id"])] = dict(action_data)
