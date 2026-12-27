@@ -1,5 +1,8 @@
 """Telegram Desktop result.json parsing. Disabled unless enable_json_import=True."""
+import csv
+import io
 import json
+import re
 import time
 from datetime import datetime
 
@@ -46,4 +49,36 @@ def parse_export(raw: bytes, extract, now=None):
         items.append(item)
         if len(items) == MAX_POSTS:
             break
+    return items
+
+
+def parse_csv(raw: bytes):
+    """Read a name,price,stock,description CSV into draft items (max MAX_POSTS)."""
+    if len(raw) > MAX_BYTES:
+        raise ValueError("The file is over 2 MB.")
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+    except (UnicodeDecodeError, csv.Error):
+        raise ValueError("I could not read it. Save the file as CSV (UTF-8).")
+    if not rows:
+        raise ValueError("The CSV has no product rows.")
+    rows = [{(k or "").strip().lower(): str(v or "").strip() for k, v in r.items() if k} for r in rows]
+    if not {"name", "price", "stock"} <= set(rows[0]):
+        raise ValueError("The first line must be: name,price,stock,description")
+    if len(rows) > MAX_POSTS:
+        raise ValueError(f"Send at most {MAX_POSTS} products per file.")
+    items = []
+    for n, row in enumerate(rows, 1):
+        price = row["price"].replace(",", "")
+        valid_price = re.fullmatch(r"\d{1,9}(\.\d{1,2})?", price) and float(price) > 0
+        stock = row["stock"]
+        items.append({
+            "name": row["name"][:80],
+            "price": price if valid_price else None,
+            "stock_qty": int(stock) if re.fullmatch(r"\d{1,6}", stock) else None,
+            "description": row.get("description", "")[:500],
+            "channel_msg_id": None,
+            "photo_file_id": None,
+            "source_id": f"csv{n}-{row['name'].lower()}",
+        })
     return items

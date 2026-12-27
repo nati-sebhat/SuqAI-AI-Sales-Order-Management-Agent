@@ -214,6 +214,15 @@ async def handle_order_callback(
     if new_status is S.CANCELLED and current not in (S.AWAITING_PAYMENT, S.CANCELLED):
         notice += " If you already paid, please arrange the refund between buyer and seller."
     await _safe_send(telegram, int(order["buyer_telegram_id"]), notice)
+    if new_status is S.COMPLETED and (shop.get("services") or {}).get("reviews", True):
+        from modules.customer_agent.commands import rating_keyboard
+
+        await _safe_send(
+            telegram,
+            int(order["buyer_telegram_id"]),
+            "How was your order? Rate it from 1 to 5.",
+            reply_markup=rating_keyboard(shop_id, order_id),
+        )
     if actor == "buyer":
         await _safe_send(telegram, int(shop["owner_telegram_id"]), f"The buyer cancelled. {notice}")
     if failed:

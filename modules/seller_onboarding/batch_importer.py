@@ -204,7 +204,7 @@ async def handle_result_json_upload(
 ) -> None:
     """Router entrypoint for Telegram Desktop result.json catalog imports."""
     from .bridge import build_ports
-    from .json_import import MAX_BYTES, parse_export
+    from .json_import import MAX_BYTES, parse_csv, parse_export
     from .parser import parse_product
 
     shop = db.get_shop(shop_id)
@@ -212,8 +212,9 @@ async def handle_result_json_upload(
         return
 
     file_name = str(document.get("file_name") or "")
-    if not file_name.lower().endswith(".json"):
-        await telegram.send_message(seller_telegram_id, "Please send the result.json file (not HTML).")
+    is_csv = file_name.lower().endswith(".csv")
+    if not is_csv and not file_name.lower().endswith(".json"):
+        await telegram.send_message(seller_telegram_id, "Please send a .csv file or result.json (not HTML).")
         return
     if int(document.get("file_size") or 0) > MAX_BYTES:
         await telegram.send_message(seller_telegram_id, "The file is over 2 MB. Export a shorter date range.")
@@ -225,7 +226,8 @@ async def handle_result_json_upload(
         return
 
     try:
-        items = parse_export(await telegram.download_file(file_id), parse_product)
+        raw = await telegram.download_file(file_id)
+        items = parse_csv(raw) if is_csv else parse_export(raw, parse_product)
     except ValueError as error:
         await telegram.send_message(seller_telegram_id, str(error))
         return

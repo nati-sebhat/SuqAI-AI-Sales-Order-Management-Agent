@@ -250,6 +250,13 @@ async def confirm_order_and_reserve_stock(
 # so a buyer who pauses can continue, and every record is scoped by shop_id.
 # ---------------------------------------------------------------------------
 
+def _ordering_closed(db: DynamoDBAdapter, shop_id: str) -> bool:
+    shop = db.get_shop(shop_id) or {}
+    return shop.get("status") == "paused" or not (shop.get("services") or {}).get("ordering", True)
+
+
+_CLOSED_TEXT = "This shop isn't taking orders right now. Your cart is kept."
+
 CONFIRM_PREFIX = "ord:confirm:"        # callback_data = ord:confirm:<shop_id>
 CANCEL_PREFIX = "ord:cocancel:"        # callback_data = ord:cocancel:<shop_id>
 _MAX_CALLBACK_BYTES = 64               # Telegram limit for callback_data
@@ -308,6 +315,9 @@ async def start_checkout(
 ) -> None:
     """Show the quote for the buyer's cart and ask for their name."""
     db = db or _default_db()
+    if _ordering_closed(db, shop_id):
+        await telegram.send_message(buyer_telegram_id, _CLOSED_TEXT)
+        return
     state = _load_state(db, shop_id, buyer_telegram_id)
     raw_cart = list(state.get("cart") or [])
     if not raw_cart:
@@ -483,6 +493,11 @@ async def handle_checkout_callback(
         db.put_conversation_state(state)
         await answer("Cancelled")
         await telegram.send_message(buyer_id, "Checkout cancelled. Your cart is kept.")
+        return
+
+    if _ordering_closed(db, shop_id):
+        await answer("Orders are closed")
+        await telegram.send_message(buyer_id, _CLOSED_TEXT)
         return
 
     await answer("Placing your order...")
