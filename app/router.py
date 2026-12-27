@@ -45,7 +45,7 @@ _PAYMENT_KEYWORD_RE = re.compile(
     r"(?:telebirr|cbe|abyssinia|dashen|awash|m-?pesa|receipt|transaction|tx\s*id|ref\b|ደረሰኝ|ትራንዛክሽን|ክፍያ)",
     re.IGNORECASE,
 )
-_TX_REF_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{8,32}\b)(?=.*\d)[A-Za-z0-9_-]+\b")
+_TX_REF_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{8,32}\b)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]+\b")
 
 _ROUTE_TARGETS: dict[str, tuple[str, str]] = {
     "channel_sync": ("modules.channel_sync.sync", "handle_channel_post"),

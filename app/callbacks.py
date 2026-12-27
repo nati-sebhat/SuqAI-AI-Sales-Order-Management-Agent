@@ -40,6 +40,7 @@ CALLBACK_ROUTES: dict[str, tuple[str, str]] = {
     "stk:": ("modules.seller_ops.stock_menu", "handle_stock_callback"),
     "ord:": ("modules.orders.fulfillment", "handle_order_callback"),
     "pay:": ("modules.payments.verifier", "handle_payment_callback"),
+    "ops:": ("modules.seller_ops.agent", "handle_seller_ops_callback"),
 }
 
 CALLBACK_PREFIXES: tuple[str, ...] = tuple(CALLBACK_ROUTES.keys())
