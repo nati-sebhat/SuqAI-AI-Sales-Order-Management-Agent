@@ -519,6 +519,27 @@ class DynamoDBAdapter:
         items.sort(key=lambda o: str(o.get("created_at", "")), reverse=True)
         return items
 
+    def list_orders_by_shop(self, shop_id: str) -> list[dict[str, Any]]:
+        """All orders of one shop (for seller reports)."""
+        kwargs: dict[str, Any] = {"KeyConditionExpression": Key("shop_id").eq(shop_id)}
+        items: list[dict[str, Any]] = []
+        while True:
+            resp = self._table("Orders").query(**kwargs)
+            items += resp.get("Items", [])
+            if "LastEvaluatedKey" not in resp:
+                return items
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+    def set_order_review(self, shop_id: str, order_id: str, *, rating: int | None = None, comment: str | None = None) -> None:
+        names = {"rating": rating, "review_comment": comment}
+        values = {k: v for k, v in names.items() if v is not None}
+        self._table("Orders").update_item(
+            Key={"shop_id": shop_id, "order_id": order_id},
+            UpdateExpression="SET " + ", ".join(f"{k} = :{k}" for k in values),
+            ConditionExpression="attribute_exists(order_id)",
+            ExpressionAttributeValues={f":{k}": v for k, v in values.items()},
+        )
+
     def update_order_status(
         self,
         shop_id: str,
@@ -553,6 +574,13 @@ class DynamoDBAdapter:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                 return False
             raise
+
+    def get_payment(self, provider_ref_key: str) -> dict[str, Any] | None:
+        """Fetch a claimed payment reference from Payments."""
+        resp = self._table("Payments").get_item(
+            Key={"provider_ref_key": provider_ref_key, "sk": "METADATA"}
+        )
+        return resp.get("Item")
 
     def update_payment_status(
         self,

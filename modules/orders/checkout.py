@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.models import CartItem, Order
 from app.telegram_client import TelegramAPIError
+from modules.orders.fulfillment import send_seller_order_card
 
 if TYPE_CHECKING:
     from adapters.dynamodb import DynamoDBAdapter
@@ -149,7 +150,17 @@ def _rollback_reservations(
                 item.qty,
             )
 
-
+def _payment_instructions(shop: dict[str, Any] | None) -> str:
+    """List the shop's receiving accounts so the buyer knows where to pay."""
+    lines = []
+    for account in (shop or {}).get("payment_accounts") or []:
+        lines.append(
+            f"- {account.get('provider')}: {account.get('account_number')} "
+            f"({account.get('account_holder_name')})"
+        )
+    if not lines:
+        return "Ask the seller where to pay."
+    return "Pay to:\n" + "\n".join(lines)
 # ---------------------------------------------------------------------------
 # 3. Confirm order
 # ---------------------------------------------------------------------------
@@ -220,8 +231,15 @@ async def confirm_order_and_reserve_stock(
         await telegram.send_message(
             buyer_telegram_id,
             f"Order {order.order_id} placed. Total: {total_amount} ETB.\n"
-            "Please pay and send your receipt photo or transaction reference here.",
+            f"{_payment_instructions(db.get_shop(shop_id))}\n"
+            "After paying, send your receipt photo or transaction reference here.",
         )
+        try:
+            await send_seller_order_card(shop_id, order.order_id, db=db, telegram=telegram)
+        except Exception:
+            # The order is already saved; a failed notice must not undo it.
+            logger.exception("Could not notify seller about order %s", order.order_id)
+        
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +249,13 @@ async def confirm_order_and_reserve_stock(
 #   {"step": "name" | "phone" | "address" | "confirm", "buyer_name": ..., ...}
 # so a buyer who pauses can continue, and every record is scoped by shop_id.
 # ---------------------------------------------------------------------------
+
+def _ordering_closed(db: DynamoDBAdapter, shop_id: str) -> bool:
+    shop = db.get_shop(shop_id) or {}
+    return shop.get("status") == "paused" or not (shop.get("services") or {}).get("ordering", True)
+
+
+_CLOSED_TEXT = "This shop isn't taking orders right now. Your cart is kept."
 
 CONFIRM_PREFIX = "ord:confirm:"        # callback_data = ord:confirm:<shop_id>
 CANCEL_PREFIX = "ord:cocancel:"        # callback_data = ord:cocancel:<shop_id>
@@ -290,6 +315,9 @@ async def start_checkout(
 ) -> None:
     """Show the quote for the buyer's cart and ask for their name."""
     db = db or _default_db()
+    if _ordering_closed(db, shop_id):
+        await telegram.send_message(buyer_telegram_id, _CLOSED_TEXT)
+        return
     state = _load_state(db, shop_id, buyer_telegram_id)
     raw_cart = list(state.get("cart") or [])
     if not raw_cart:
@@ -465,6 +493,11 @@ async def handle_checkout_callback(
         db.put_conversation_state(state)
         await answer("Cancelled")
         await telegram.send_message(buyer_id, "Checkout cancelled. Your cart is kept.")
+        return
+
+    if _ordering_closed(db, shop_id):
+        await answer("Orders are closed")
+        await telegram.send_message(buyer_id, _CLOSED_TEXT)
         return
 
     await answer("Placing your order...")

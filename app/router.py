@@ -100,10 +100,12 @@ def _is_import_document(message: dict[str, Any]) -> bool:
         return False
     file_name = str(doc.get("file_name") or "").lower()
     mime_type = str(doc.get("mime_type") or "").lower()
-    return file_name.endswith((".json", ".html", ".htm")) or mime_type in (
+    return file_name.endswith((".json", ".zip", ".csv", ".html", ".htm")) or mime_type in (
         "application/json",
         "text/json",
         "text/html",
+        "text/csv",
+        "application/zip",
     )
 
 
@@ -338,7 +340,7 @@ async def _handle_buyer_start_deep_link(
             else:
                 lines.append(f"Selected item: {name}")
 
-    lines.append("Ask any question about this shop or product, or send /orders to track orders.")
+    lines.append("I am an AI assistant. Ask about products, send /checkout to order, /orders to track, or /human to reach the seller.")
     if is_seller:
         lines.append("(Preview mode active — send /testbuyer to return to seller mode.)")
 
@@ -509,6 +511,10 @@ async def route_update(
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
             )
+        from modules.seller_ops.commands import handle_seller_command
+
+        if await handle_seller_command(seller_shop, sender_id, command, cmd_arg, db=db, telegram=telegram):
+            return {"status": "ok", "route": "seller_command"}
         if command == "/stock":
             return await _invoke_route_handler(
                 "stock_menu",
@@ -666,6 +672,12 @@ async def route_update(
             notify_chat_id=sender_id,
             unimplemented_text="Order tracking is not available yet.",
         )
+
+    if command in ("/human", "/review"):
+        from modules.customer_agent.commands import handle_buyer_command
+
+        await handle_buyer_command(active_shop_id, sender_id, command, cmd_arg, db=db, telegram=telegram)
+        return {"status": "ok", "route": "buyer_command"}
 
     # e2) Buyer /checkout command (exempt from daily AI cap)
     if command == "/checkout":

@@ -61,6 +61,10 @@ class FakeDB:
         self.payments[key] = {**payment_data, "provider_ref_key": key}
         return True
 
+    def get_payment(self, provider_ref_key: str) -> dict[str, Any] | None:
+        row = self.payments.get(provider_ref_key)
+        return dict(row) if row else None
+
     def update_payment_status(
         self,
         provider_ref_key: str,
@@ -225,7 +229,7 @@ def test_auto_verify_disabled_routes_to_seller_fallback() -> None:
         )
     )
     assert db.get_order("shopA", "ord_1")["status"] == OrderStatus.PAID.value
-    assert db.payments["TELEBIRR#FT99887766"]["status"] == "approved"
+    assert db.payments["REF#FT99887766"]["status"] == "approved"
 
 
 def test_receipt_text_ref_and_bedrock_failure_fallback() -> None:
@@ -244,7 +248,7 @@ def test_receipt_text_ref_and_bedrock_failure_fallback() -> None:
         )
     )
     assert res_txt["status"] == "seller_review"
-    assert res_txt["provider_ref_key"] == "TELEBIRR#CH2409876543"
+    assert res_txt["provider_ref_key"] == "REF#CH2409876543"
 
     # Photo OCR failure falls back to manual seller approval instead of crashing
     class BrokenBedrock:
@@ -264,3 +268,26 @@ def test_receipt_text_ref_and_bedrock_failure_fallback() -> None:
     )
     assert res_img["status"] == "seller_review"
     assert db.get_order("shopB", "ord_2")["status"] == OrderStatus.PAYMENT_REVIEW.value
+
+
+def _send_ref(db, tg, order, provider):
+    receipt = ReceiptExtraction(provider=provider, transaction_ref="FT55555555", is_readable=True)
+    return asyncio.run(verify_and_route_payment(order, receipt, db=db, telegram=tg, settings=Settings()))
+
+
+def _reject(db, tg, action_id):
+    query = {"id": "c", "from": {"id": 100}, "data": f"pay:no:{action_id}"}
+    asyncio.run(handle_payment_callback(query, db=db, telegram=tg))
+
+
+def test_reference_cannot_be_reused_by_dropping_the_provider():
+    db, tg, order_a, order_b = _seed_db()
+    assert _send_ref(db, tg, order_a, "Telebirr")["status"] == "seller_review"
+    assert _send_ref(db, tg, order_b, None)["status"] == "duplicate_rejected"
+
+
+def test_rejected_reference_can_be_resent_for_the_same_order_only():
+    db, tg, order_a, order_b = _seed_db()
+    _reject(db, tg, _send_ref(db, tg, order_a, "Telebirr")["action_id"])
+    assert _send_ref(db, tg, order_b, "Telebirr")["status"] == "duplicate_rejected"
+    assert _send_ref(db, tg, order_a, "Telebirr")["status"] == "seller_review"

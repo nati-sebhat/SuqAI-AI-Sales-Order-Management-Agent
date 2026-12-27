@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Lightweight AWS Lambda (Python 3.13) deployment package builder.
-# Owner: Natnael Sebhat
-#
-# TODO: Implement packaging steps (without Docker) keeping unzipped bundle < 250 MB:
-#   1. Create a clean temporary build directory (e.g. build/lambda_pkg).
-#   2. Install ONLY runtime dependencies from requirements.txt targeting
-#      manylinux2014_x86_64 and Python 3.13 (--only-binary=:all:) — omit boto3
-#      (preinstalled in AWS Lambda Python 3.13) and omit requirements-dev.txt.
-#   3. Copy app/, adapters/, and modules/ into the build directory (excluding __pycache__).
-#   4. Strip tests/dist-info bloat if needed, verify unzipped size < 250 MB, and zip to suqai_lambda.zip.
+# Build suqai_lambda.zip for AWS Lambda (Python 3.13) without Docker.
 set -euo pipefail
-
-echo "TODO: implement build_lambda_zip.sh"
-exit 1
+cd "$(dirname "$0")/.."
+rm -rf build/lambda_pkg suqai_lambda.zip
+mkdir -p build/lambda_pkg
+grep -vi '^boto3' requirements.txt > build/runtime.txt
+python -m pip install -r build/runtime.txt -t build/lambda_pkg \
+  --platform manylinux2014_x86_64 --python-version 3.13 --implementation cp --only-binary=:all:
+cp -r app adapters modules build/lambda_pkg/
+find build/lambda_pkg -name '__pycache__' -type d -prune -exec rm -rf {} +
+(cd build/lambda_pkg && zip -qr ../../suqai_lambda.zip .)
+echo "Built suqai_lambda.zip"

@@ -1,18 +1,22 @@
 """Draft preview, editing and saving of imported products (CAT-2, CAT-5)."""
 import hashlib
+import logging
 import re
 import time
 from decimal import Decimal, InvalidOperation
 
+from .namer import clean_names
 from .setup_flow import buttons
+from .zip_import import MAX_ZIP_BYTES, parse_zip, upload_photos
 
 TTL = 30 * 60
 MAX_ITEMS = 40  # keeps the preview under Telegram's 4096-character limit
 
 
 class BatchImporter:
-    def __init__(self, tg, db, vectors, extract):
+    def __init__(self, tg, db, vectors, extract, ai=None):
         self.tg, self.db, self.vectors, self.extract = tg, db, vectors, extract
+        self.ai = ai
 
     @staticmethod
     def action_id(shop):
@@ -44,8 +48,36 @@ class BatchImporter:
         item["channel_msg_id"] = origin.get("message_id") if own else None
         item["photo_file_id"] = message["photo"][-1]["file_id"] if message.get("photo") else None
         item["source_id"] = str(item["channel_msg_id"] or f"d{message['message_id']}")
+        if item["photo_file_id"] and await self.attach_photo(shop, chat_id, origin.get("message_id"), item):
+            return
+        clean_names(self.ai, [item])
         await self.add_item(shop, chat_id, item)
         await self.preview(shop)
+
+    async def attach_photo(self, shop, chat_id, post_id, item):
+        """A forwarded post of a product we already have (same post number and price) only adds its photo."""
+        if post_id is None:
+            return False
+
+        def same(other):
+            return (other.get("channel_msg_id") is not None and int(other["channel_msg_id"]) == int(post_id)
+                    and other.get("price") is not None and item["price"] is not None
+                    and Decimal(str(other["price"])) == Decimal(item["price"]))
+
+        d = await self.draft(shop)
+        for existing in (d or {}).get("items", []):
+            if same(existing):
+                existing["photo_file_id"] = item["photo_file_id"]
+                await self.db.save_pending(self.action_id(shop), d)
+                await self.preview(shop)
+                return True
+        get_product = getattr(self.db, "get_product", None)
+        product = await get_product(shop["shop_id"], f"p{post_id}") if get_product else None
+        if product and Decimal(str(product["price"])) == Decimal(item["price"] or "-1"):
+            await self.db.put_product({**product, "photo_file_id": item["photo_file_id"]})
+            await self.tg.send_message(chat_id, f"Photo added to {product['name']}.")
+            return True
+        return False
 
     async def add_item(self, shop, chat_id, item):
         await self.ensure_draft(shop, chat_id)
@@ -64,9 +96,10 @@ class BatchImporter:
         for n, i in enumerate(d["items"], 1):
             price = f"{i['price']} ETB" if i["price"] is not None else "PRICE?"
             stock = f"stock {i['stock_qty']}" if i["stock_qty"] is not None else "STOCK?"
-            lines.append(f"{n}. {i['name'][:40] or 'NAME?'} | {price} | {stock}")
+            photo = " | photo" if i.get("photo_file_id") else ""
+            lines.append(f"{n}. {i['name'][:40] or 'NAME?'} | {price} | {stock}{photo}")
         if any(self.missing(i) for i in d["items"]):
-            lines.append("\nFill the ? fields, e.g. '2 price 950', '2 stock 5', '2 name USB cable'.")
+            lines.append("\nFill the ? fields, e.g. 'all stock 5', '2 price 950', '2 name USB cable'.")
         aid = self.action_id(shop)
         kb = buttons([("Save All", f"ing:save:{aid}"), ("Edit", f"ing:edit:{aid}"), ("Cancel", f"ing:cancel:{aid}")])
         if d["message_id"] and not fresh:
@@ -87,6 +120,14 @@ class BatchImporter:
         d = await self.draft(shop)
         if not d:
             return False
+        every = re.fullmatch(r"\s*all\s+stock\s+(\d{1,6})\s*", text, re.I)
+        if every:
+            targets = [i for i in d["items"] if i["stock_qty"] is None] or d["items"]
+            for i in targets:
+                i["stock_qty"] = int(every.group(1))
+            await self.db.save_pending(self.action_id(shop), d)
+            await self.preview(shop, fresh=True)
+            return True
         remove = re.fullmatch(r"\s*remove\s+(\d+)\s*", text, re.I)
         edit = re.fullmatch(r"\s*(\d+)\s+(price|stock|name)\s+(.+?)\s*", text, re.I)
         if not remove and not edit:
@@ -175,6 +216,7 @@ async def handle_forwarded_batch(
     settings=None,
     vector_store=None,
     embed_fn=None,
+    bedrock=None,
 ) -> None:
     """Router entrypoint for forwarded seller product posts."""
     from .bridge import build_ports
@@ -185,7 +227,7 @@ async def handle_forwarded_batch(
         return
 
     db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
-    importer = BatchImporter(telegram, db_port, vec_port, parse_product)
+    importer = BatchImporter(telegram, db_port, vec_port, parse_product, ai=bedrock)
     for msg in messages:
         if isinstance(msg, dict):
             await importer.add_forwarded(shop, seller_telegram_id, msg)
@@ -201,10 +243,11 @@ async def handle_result_json_upload(
     settings=None,
     vector_store=None,
     embed_fn=None,
+    bedrock=None,
 ) -> None:
     """Router entrypoint for Telegram Desktop result.json catalog imports."""
     from .bridge import build_ports
-    from .json_import import MAX_BYTES, parse_export
+    from .json_import import MAX_BYTES, parse_csv, parse_export
     from .parser import parse_product
 
     shop = db.get_shop(shop_id)
@@ -212,11 +255,13 @@ async def handle_result_json_upload(
         return
 
     file_name = str(document.get("file_name") or "")
-    if not file_name.lower().endswith(".json"):
-        await telegram.send_message(seller_telegram_id, "Please send the result.json file (not HTML).")
+    is_csv = file_name.lower().endswith(".csv")
+    is_zip = file_name.lower().endswith(".zip")
+    if not is_csv and not is_zip and not file_name.lower().endswith(".json"):
+        await telegram.send_message(seller_telegram_id, "Please send a .zip of your JSON export, result.json or a .csv file.")
         return
-    if int(document.get("file_size") or 0) > MAX_BYTES:
-        await telegram.send_message(seller_telegram_id, "The file is over 2 MB. Export a shorter date range.")
+    if int(document.get("file_size") or 0) > (MAX_ZIP_BYTES if is_zip else MAX_BYTES):
+        await telegram.send_message(seller_telegram_id, "The file is too big (ZIP: 20 MB, others: 2 MB). Export a shorter date range.")
         return
 
     file_id = str(document.get("file_id") or "")
@@ -224,10 +269,20 @@ async def handle_result_json_upload(
         await telegram.send_message(seller_telegram_id, "That file is missing a Telegram file_id.")
         return
 
+    await telegram.send_message(seller_telegram_id, "Got your file. Reading it now...")
     try:
-        items = parse_export(await telegram.download_file(file_id), parse_product)
+        raw = await telegram.download_file(file_id)
+        photos = {}
+        if is_zip:
+            items, photos = parse_zip(raw, parse_product)
+        else:
+            items = parse_csv(raw) if is_csv else parse_export(raw, parse_product)
     except ValueError as error:
         await telegram.send_message(seller_telegram_id, str(error))
+        return
+    except Exception:
+        logging.getLogger(__name__).exception("Catalog import failed for shop %s", shop_id)
+        await telegram.send_message(seller_telegram_id, "I couldn't download that file. Please send it again.")
         return
 
     if not items:
@@ -235,7 +290,10 @@ async def handle_result_json_upload(
         return
 
     db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
-    importer = BatchImporter(telegram, db_port, vec_port, parse_product)
+    importer = BatchImporter(telegram, db_port, vec_port, parse_product, ai=bedrock)
+    if not is_csv:
+        clean_names(bedrock, items)
+    await upload_photos(telegram, seller_telegram_id, items, photos)
     for item in items:
         await importer.add_item(shop, seller_telegram_id, item)
     await importer.preview(shop, fresh=True)

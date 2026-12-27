@@ -42,6 +42,7 @@ CALLBACK_ROUTES: dict[str, tuple[str, str]] = {
     "ord:cocancel:": ("modules.orders.checkout", "handle_checkout_callback"),
     "ord:": ("modules.orders.fulfillment", "handle_order_callback"),
     "pay:": ("modules.payments.verifier", "handle_payment_callback"),
+    "rev:": ("modules.customer_agent.commands", "handle_review_callback"),
     "ops:": ("modules.seller_ops.agent", "handle_seller_ops_callback"),
 }
 

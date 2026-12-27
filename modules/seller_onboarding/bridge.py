@@ -22,7 +22,7 @@ from modules.channel_sync.sync import attach_order_button, get_shop_by_channel
 logger = logging.getLogger(__name__)
 
 _DRAFT_EDIT_RE = re.compile(
-    r"^\s*(?:remove\s+\d+|\d+\s+(?:price|stock|name)\s+.+?)\s*$",
+    r"^\s*(?:all\s+stock\s+\d+|remove\s+\d+|\d+\s+(?:price|stock|name)\s+.+?)\s*$",
     re.IGNORECASE,
 )
 
@@ -162,6 +162,9 @@ class DynamoDBPortAdapter:
                     "updated_at": item["updated_at"],
                 }
             )
+
+    async def get_product(self, shop_id: str, product_id: str) -> dict[str, Any] | None:
+        return self._db.get_product(shop_id, product_id)
 
     async def put_product(self, product: dict[str, Any]) -> None:
         item = dict(product)
