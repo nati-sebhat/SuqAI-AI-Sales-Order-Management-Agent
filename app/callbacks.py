@@ -61,6 +61,9 @@ def _select_handler_kwargs(
     telegram: TelegramClient,
     db: DynamoDBAdapter | None,
     settings: Settings | None,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
 ) -> dict[str, Any]:
     sig = inspect.signature(handler)
     params = sig.parameters
@@ -75,6 +78,9 @@ def _select_handler_kwargs(
         "telegram": telegram,
         "db": db,
         "settings": settings,
+        "bedrock": bedrock,
+        "vector_store": vector_store,
+        "embed_fn": embed_fn,
     }
     selected: dict[str, Any] = {}
     for key, value in candidates.items():
@@ -110,6 +116,9 @@ async def dispatch_callback(
     *,
     db: DynamoDBAdapter | None = None,
     settings: Settings | None = None,
+    bedrock: Any | None = None,
+    vector_store: Any | None = None,
+    embed_fn: Callable[[str], list[float]] | None = None,
     handlers: Mapping[str, CallbackHandler] | None = None,
 ) -> dict[str, Any]:
     """Route an incoming callback_query by its registered module prefix."""
@@ -141,6 +150,9 @@ async def dispatch_callback(
             telegram=telegram,
             db=db,
             settings=settings,
+            bedrock=bedrock,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
         )
         await handler(callback_query, **kwargs)
     except NotImplementedError:

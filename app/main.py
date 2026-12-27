@@ -29,6 +29,10 @@ app = FastAPI(title="SuqAI Bot API", version="0.1.0")
 
 _db: DynamoDBAdapter | None = None
 _telegram: TelegramClient | None = None
+_ai_clients_ready: bool = False
+_ai: Any | None = None
+_vector_store: Any | None = None
+_embed_fn: Any | None = None
 
 
 def _build_clients(cfg: Settings) -> tuple[DynamoDBAdapter, TelegramClient]:
@@ -46,6 +50,56 @@ def _get_clients(cfg: Settings) -> tuple[DynamoDBAdapter, TelegramClient]:
     if _db is None or _telegram is None:
         _db, _telegram = _build_clients(cfg)
     return _db, _telegram
+
+
+def _build_ai_clients(cfg: Settings) -> tuple[Any | None, Any | None, Any | None]:
+    """Build the configured LLM adapter (Gemini or Bedrock), S3 vector store, and embed_fn."""
+    ai: Any | None = None
+    if cfg.llm_provider == "gemini":
+        if cfg.gemini_api_key:
+            from adapters.gemini import GeminiAdapter
+
+            ai = GeminiAdapter(
+                api_key=cfg.gemini_api_key,
+                chat_model_id=cfg.gemini_chat_model,
+                embed_model_id=cfg.gemini_embed_model,
+                embed_dimensions=cfg.gemini_embed_dimensions,
+            )
+        else:
+            logger.warning("LLM_PROVIDER=gemini but GEMINI_API_KEY is empty; AI features disabled.")
+    else:
+        from adapters.bedrock import BedrockAdapter
+
+        ai = BedrockAdapter(
+            region_name=cfg.aws_region,
+            chat_model_id=cfg.bedrock_chat_model_id,
+            embed_model_id=cfg.bedrock_embed_model_id,
+            embed_dimensions=cfg.bedrock_embed_dimensions,
+        )
+
+    vector_store: Any | None = None
+    if cfg.s3_bucket_name:
+        from adapters.s3_vectors import S3VectorAdapter
+
+        vector_store = S3VectorAdapter(
+            bucket_name=cfg.s3_bucket_name,
+            cache_dir=cfg.vector_cache_dir,
+            region_name=cfg.aws_region,
+        )
+    else:
+        logger.warning("S3_BUCKET_NAME is empty; vector indexing and semantic search disabled.")
+
+    embed_fn = ai.embed_text if ai is not None else None
+    return ai, vector_store, embed_fn
+
+
+def _get_ai_clients(cfg: Settings) -> tuple[Any | None, Any | None, Any | None]:
+    """Lazily reuse AI and vector clients across warm Lambda invocations."""
+    global _ai_clients_ready, _ai, _vector_store, _embed_fn
+    if not _ai_clients_ready:
+        _ai, _vector_store, _embed_fn = _build_ai_clients(cfg)
+        _ai_clients_ready = True
+    return _ai, _vector_store, _embed_fn
 
 
 @app.get("/health")
@@ -86,8 +140,17 @@ async def telegram_webhook(
         raise HTTPException(status_code=400, detail="Update payload must be a JSON object.")
 
     db, telegram = _get_clients(settings)
+    ai, vector_store, embed_fn = _get_ai_clients(settings)
     try:
-        result = await route_update(update=update, settings=settings, db=db, telegram=telegram)
+        result = await route_update(
+            update=update,
+            settings=settings,
+            db=db,
+            telegram=telegram,
+            bedrock=ai,
+            vector_store=vector_store,
+            embed_fn=embed_fn,
+        )
     except Exception:
         logger.exception("Unhandled error while processing update_id=%s", update.get("update_id"))
         return {"ok": False, "error": "internal_error"}
@@ -104,8 +167,15 @@ async def run_local_polling() -> None:
         raise RuntimeError("Local polling is only intended when APP_ENV=local.")
 
     db, telegram = _get_clients(settings)
+    ai, vector_store, embed_fn = _get_ai_clients(settings)
     bot_username = await telegram.get_bot_username()
-    logger.info("Starting local long polling for @%s", bot_username)
+    logger.info(
+        "Starting local long polling for @%s (llm=%s, ai=%s, vectors=%s)",
+        bot_username,
+        settings.llm_provider,
+        ai is not None,
+        vector_store is not None,
+    )
 
     offset: int | None = None
     while True:
@@ -121,6 +191,9 @@ async def run_local_polling() -> None:
                     settings=settings,
                     db=db,
                     telegram=telegram,
+                    bedrock=ai,
+                    vector_store=vector_store,
+                    embed_fn=embed_fn,
                 )
         except asyncio.CancelledError:
             raise
