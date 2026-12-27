@@ -290,8 +290,11 @@ async def verify_and_route_payment(
 
     provider_norm = _normalize_provider(extraction.provider)
     tx_ref_norm = (extraction.transaction_ref or "").strip().upper()
-    has_ref = bool(provider_norm and tx_ref_norm)
-    provider_ref_key: str | None = f"{provider_norm}#{tx_ref_norm}" if has_ref else None
+    # A pasted reference without a provider name must still be blocked from reuse,
+    # so it is keyed under UNKNOWN instead of skipping the duplicate guard.
+    dedup_provider = provider_norm or ("UNKNOWN" if tx_ref_norm else "")
+    has_ref = bool(dedup_provider and tx_ref_norm)
+    provider_ref_key: str | None = f"{dedup_provider}#{tx_ref_norm}" if has_ref else None
 
     # 1. Global duplicate reference guard BEFORE changing order state
     if has_ref:
@@ -300,7 +303,7 @@ async def verify_and_route_payment(
             "shop_id": order.shop_id,
             "order_id": order.order_id,
             "buyer_telegram_id": int(order.buyer_telegram_id),
-            "provider": provider_norm,
+            "provider": dedup_provider,
             "transaction_ref": tx_ref_norm,
             "expected_amount": _to_decimal(order.total_amount) or Decimal("0"),
             "status": "pending_review",
@@ -315,11 +318,11 @@ async def verify_and_route_payment(
         if extraction.receiver_name:
             payment_item["receiver_name"] = str(extraction.receiver_name).strip()
 
-        is_unique = db.put_payment_if_unique(provider_norm, tx_ref_norm, payment_item)
+        is_unique = db.put_payment_if_unique(dedup_provider, tx_ref_norm, payment_item)
         if not is_unique:
             await telegram.send_message(
                 order.buyer_telegram_id,
-                f"This transaction reference ({provider_norm} / {tx_ref_norm}) has already been used. "
+                f"This transaction reference ({dedup_provider} / {tx_ref_norm}) has already been used. "
                 "Please send a new valid payment receipt.",
             )
             return {
@@ -355,7 +358,7 @@ async def verify_and_route_payment(
     # 4. Optional auto-verification (strictly disabled when ENABLE_AUTO_VERIFY=false)
     auto_verify_note: str | None = None
     if cfg.enable_auto_verify and cfg.verify_api_url:
-        if has_ref and amount_match is True and receiver_match is True:
+        if has_ref and provider_norm and amount_match is True and receiver_match is True:
             poster = http_post if http_post is not None else _default_http_post
             headers: dict[str, str] = {"Content-Type": "application/json"}
             if cfg.verify_api_key:
