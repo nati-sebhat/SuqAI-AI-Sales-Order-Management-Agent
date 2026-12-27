@@ -10,6 +10,22 @@ SERVICES = {"chat": "AI chat", "ordering": "Ordering", "reviews": "Reviews"}
 _EARNED = {"paid", "accepted", "out_for_delivery", "completed"}
 
 
+MENU = {
+    "keyboard": [["/upload", "/stock"], ["/report", "/services"], ["/deliveryfee", "/testbuyer"], ["/pause", "/resume"]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+_UPLOAD_HELP = (
+    "Add products in any of these ways:\n\n"
+    "1. Forward product posts from your channel to me.\n"
+    "2. Channel history: in Telegram Desktop open your channel, Export chat history, "
+    "choose JSON, then send me result.json.\n"
+    "3. Send a .csv file whose first line is: name,price,stock,description\n\n"
+    "I show you a list first. Nothing is saved until you tap Save All."
+)
+
+
 def service_on(shop: dict | None, name: str) -> bool:
     return bool(((shop or {}).get("services") or {}).get(name, True))
 
@@ -42,8 +58,12 @@ def _report_text(orders: list[dict], days: int) -> str:
 
 async def handle_seller_command(shop: dict, seller_id: int, command: str | None, arg: str, *, db, telegram) -> bool:
     """Return True when the command was handled here."""
-    if command not in ("/services", "/pause", "/resume", "/deliveryfee", "/report"):
+    if command not in ("/menu", "/upload", "/services", "/pause", "/resume", "/deliveryfee", "/report"):
         return False
+    if command in ("/menu", "/upload"):
+        text = _UPLOAD_HELP if command == "/upload" else "Choose an option below."
+        await telegram.send_message(seller_id, text, reply_markup=MENU)
+        return True
     shop = dict(shop)
     if command in ("/pause", "/resume"):
         shop["status"] = "paused" if command == "/pause" else "live"

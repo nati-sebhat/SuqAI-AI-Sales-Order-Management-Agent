@@ -391,6 +391,19 @@ def _save_history_turn(
     db.put_conversation_state(state)
 
 
+async def _send_product_photos(telegram, db, shop_id: str, buyer_id: int, reply: str) -> None:
+    """Show photos of up to 2 products the reply names. A failure never affects the chat."""
+    try:
+        named = [
+            p for p in db.list_products(shop_id)
+            if p.get("photo_file_id") and str(p.get("name", "")).lower() in reply.lower()
+        ]
+        for product in named[:2]:
+            await telegram.send_photo(buyer_id, product["photo_file_id"], caption=str(product["name"]))
+    except Exception:
+        logger.warning("Could not send product photos for shop_id=%s", shop_id, exc_info=True)
+
+
 async def run_customer_agent(
     shop_id: str,
     buyer_telegram_id: int,
@@ -566,3 +579,4 @@ async def run_customer_agent(
             )
 
     await tg_client.send_message(buyer_telegram_id, reply_text)
+    await _send_product_photos(tg_client, db_adapter, shop_id, buyer_telegram_id, reply_text)

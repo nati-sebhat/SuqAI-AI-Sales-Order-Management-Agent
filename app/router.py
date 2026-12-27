@@ -100,11 +100,12 @@ def _is_import_document(message: dict[str, Any]) -> bool:
         return False
     file_name = str(doc.get("file_name") or "").lower()
     mime_type = str(doc.get("mime_type") or "").lower()
-    return file_name.endswith((".json", ".csv", ".html", ".htm")) or mime_type in (
+    return file_name.endswith((".json", ".zip", ".csv", ".html", ".htm")) or mime_type in (
         "application/json",
         "text/json",
         "text/html",
         "text/csv",
+        "application/zip",
     )
 
 
