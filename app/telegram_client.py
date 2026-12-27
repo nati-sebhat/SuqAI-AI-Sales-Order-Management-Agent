@@ -85,16 +85,22 @@ class TelegramClient:
 
     async def get_chat(self, chat_id: int | str) -> dict[str, Any]:
         """Fetch metadata for a user, group, or channel."""
-        result = await self._post("getChat", {"chat_id": chat_id})
+        from decimal import Decimal
+
+        clean_chat_id = int(chat_id) if isinstance(chat_id, Decimal) else chat_id
+        result = await self._post("getChat", {"chat_id": clean_chat_id})
         if not isinstance(result, dict):
             raise TelegramAPIError("Telegram API getChat returned unexpected result.")
         return result
 
     async def get_chat_member(self, chat_id: int | str, user_id: int) -> dict[str, Any]:
         """Fetch a user's or bot's membership status in a channel or group."""
+        from decimal import Decimal
+
+        clean_chat_id = int(chat_id) if isinstance(chat_id, Decimal) else chat_id
         result = await self._post(
             "getChatMember",
-            {"chat_id": chat_id, "user_id": user_id},
+            {"chat_id": clean_chat_id, "user_id": int(user_id)},
         )
         if not isinstance(result, dict):
             raise TelegramAPIError("Telegram API getChatMember returned unexpected result.")
