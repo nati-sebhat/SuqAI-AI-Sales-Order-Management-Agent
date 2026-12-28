@@ -6,6 +6,8 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from .namer import clean_names
+from app.seller_shop import resolve_selected_shop, shop_is_owned_by
+
 from .setup_flow import buttons
 from .zip_import import MAX_ZIP_BYTES, parse_zip, upload_photos
 
@@ -333,10 +335,25 @@ async def handle_import_callback(
     if len(parts) != 3 or not isinstance(user_id, int) or isinstance(user_id, bool):
         return
 
-    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
-    shop = await db_port.get_shop_by_owner(user_id)
-    if not shop or shop.get("status") == "setup":
+    action_id = parts[2]
+    if not action_id.startswith("imp") or len(action_id) <= 3:
         return
+    shop_id = action_id[3:]
+    shop = db.get_shop(shop_id)
+    selected_shop = resolve_selected_shop(db, user_id)
+    pending = db.get_pending_action(action_id)
+    if (
+        not shop_is_owned_by(shop, user_id)
+        or not isinstance(selected_shop, dict)
+        or str(selected_shop.get("shop_id") or "") != shop_id
+        or not isinstance(pending, dict)
+        or str(pending.get("shop_id") or "") != shop_id
+        or str(pending.get("actor_telegram_id") or "") != str(user_id)
+        or shop.get("status") == "setup"
+    ):
+        return
+
+    db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
 
     importer = BatchImporter(telegram, db_port, vec_port, parse_product)
     await importer.on_callback(shop, chat_id, data)

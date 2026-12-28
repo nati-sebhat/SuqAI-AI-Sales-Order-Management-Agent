@@ -9,6 +9,12 @@ class FakeDB:
     async def get_shop_by_owner(self, owner_id):
         return copy.deepcopy(next((s for s in self.shops.values() if s["owner_telegram_id"] == owner_id), None))
 
+    async def list_shops_by_owner(self, owner_id):
+        return copy.deepcopy([s for s in self.shops.values() if s["owner_telegram_id"] == owner_id])
+
+    async def get_shop_by_id(self, shop_id):
+        return copy.deepcopy(self.shops.get(shop_id))
+
     async def get_shop_by_channel(self, channel_id):
         return copy.deepcopy(next((s for s in self.shops.values() if s.get("channel_id") == channel_id), None))
 
