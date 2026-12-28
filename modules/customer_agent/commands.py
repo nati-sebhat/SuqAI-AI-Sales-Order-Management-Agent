@@ -4,8 +4,38 @@ from __future__ import annotations
 from modules.customer_agent.handoff import handoff_to_human
 
 
+BUYER_MENU = {
+    "keyboard": [["/cart", "/checkout"], ["/orders", "/howtopay"], ["/human", "/clearcart"], ["/menu"]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
+
 async def handle_buyer_command(shop_id: str, buyer_id: int, command: str, arg: str, *, db, telegram) -> None:
     shop = db.get_shop(shop_id) or {}
+    if command in ("/menu", "/cart", "/clearcart", "/howtopay"):
+        state = db.get_conversation_state(shop_id, buyer_id) or {}
+        cart = state.get("cart") or []
+        menu = BUYER_MENU
+        if int(shop.get("owner_telegram_id") or 0) == buyer_id:
+            menu = {**BUYER_MENU, "keyboard": BUYER_MENU["keyboard"] + [["/testbuyer"]]}
+        if command == "/menu":
+            reply = "Choose an option, or just ask me about a product."
+        elif command == "/howtopay":
+            lines = [f"- {a.get('provider')}: {a.get('account_number')} ({a.get('account_holder_name')})"
+                     for a in shop.get("payment_accounts") or []]
+            reply = ("Pay to:\n" + "\n".join(lines) +
+                     "\nAfter /checkout, send your receipt screenshot or transaction reference here.")
+        elif not cart:
+            reply = "Your cart is empty. Ask me for a product, for example: add one USB cable."
+        elif command == "/clearcart":
+            db.put_conversation_state({**state, "cart": []})
+            reply = "Cart cleared."
+        else:
+            reply = "Your cart:\n" + "\n".join(f"- {i['name']} x{i['qty']} @ {i['unit_price']} ETB" for i in cart)
+            reply += f"\nSubtotal: {sum(int(i['qty']) * float(i['unit_price']) for i in cart):g} ETB. Send /checkout to order."
+        await telegram.send_message(buyer_id, reply, reply_markup=menu)
+        return
     if command == "/human":
         if shop.get("owner_telegram_id") is not None and int(shop["owner_telegram_id"]) == buyer_id:
             await telegram.send_message(buyer_id, "You own this shop. Test /human from a second account.")

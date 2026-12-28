@@ -13,6 +13,7 @@ from adapters.dynamodb import DynamoDBAdapter
 from adapters.s3_vectors import S3VectorAdapter
 from app.config import Settings, get_settings
 from app.telegram_client import TelegramClient
+from modules.customer_agent import waitlist
 from modules.customer_agent.handoff import handoff_to_human
 from modules.customer_agent.tools import (
     add_to_cart,
@@ -40,6 +41,7 @@ _ALLOWED_TOOLS = frozenset(
         "view_cart",
         "get_shop_policies",
         "request_human",
+        "notify_when_available",
     }
 )
 
@@ -159,6 +161,13 @@ _CUSTOMER_TOOL_CONFIG: dict[str, Any] = {
         },
         {
             "toolSpec": {
+                "name": "notify_when_available",
+                "description": "Call when the buyer wants an item related to this shop that is sold out or not sold yet. They get a message when it is in stock.",
+                "inputSchema": {"json": {"type": "object", "properties": {"item": {"type": "string", "description": "Short product name in the catalog's language"}}, "required": ["item"]}},
+            }
+        },
+        {
+            "toolSpec": {
                 "name": "request_human",
                 "description": "Connect the buyer to the shop owner: they ask for a person, complain, negotiate, or you cannot answer.",
                 "inputSchema": {"json": {"type": "object", "properties": {"reason": {"type": "string"}}}},
@@ -217,7 +226,7 @@ def _build_system_prompt(
     lang_str = ", ".join(str(lang) for lang in languages) if isinstance(languages, list) else "en, am"
 
     prompt_lines = [
-        f"You are the bilingual AI sales assistant for '{shop_name}' on Telegram (currency: {currency}, supported languages: {lang_str}).",
+        f"Your name is '{shop_name} Assistant'. You are the bilingual AI sales assistant for '{shop_name}' on Telegram (currency: {currency}, supported languages: {lang_str}).",
         "Rules:",
         "1. Disclose you are an AI assistant if asked or on first greeting.",
         "2. LANGUAGE: Mirror the buyer's language automatically (English or Amharic Ge'ez script). Do not mix Amharic and English mid-sentence.",
@@ -530,7 +539,9 @@ async def run_customer_agent(
                     )
                     return
 
-                result_payload, status = _execute_tool(
+                result_payload, status = (
+                    waitlist.add(db_adapter, shop_id, buyer_telegram_id, (tool_input or {}).get("item", "")), "success"
+                ) if tool_name == "notify_when_available" else _execute_tool(
                     tool_name,
                     tool_input,
                     shop_id=shop_id,

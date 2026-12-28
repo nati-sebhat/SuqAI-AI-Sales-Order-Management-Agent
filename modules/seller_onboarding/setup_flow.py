@@ -8,6 +8,23 @@ LANGS = {"en": ["en"], "am": ["am"], "both": ["en", "am"]}
 ADMIN = ("administrator", "creator")
 
 
+def is_person_name(text):
+    return (2 <= len(text) <= 80 and any(c.isalpha() for c in text)
+            and all(c.isalpha() or c in " .'’-/" for c in text))
+
+
+_ACCOUNT_RULES = {
+    "telebirr": (r"(?:\+?251|0)[79]\d{8}", "a Telebirr phone number: 09XXXXXXXX (10 digits)"),
+    "mpesa": (r"(?:\+?251|0)7\d{8}", "an M-Pesa number: 07XXXXXXXX (10 digits)"),
+    "cbe": (r"1000\d{9}", "a CBE account: 13 digits starting with 1000"),
+}
+
+
+def account_rule(provider):
+    key = re.sub(r"[^a-z]", "", str(provider).lower())
+    return _ACCOUNT_RULES.get(key, (r"\d{8,16}", "an account number: 8 to 16 digits"))
+
+
 def buttons(*rows):
     return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
 
@@ -51,7 +68,7 @@ class SetupFlow:
             "delivery_fee": "What is your delivery fee in birr? Send a number (0 if free).",
             "pay_provider": "How do you receive payments?",
             "pay_holder": "What is the account holder's full name?",
-            "pay_number": "What is the account or wallet number?",
+            "pay_number": "Send " + account_rule((shop.get("draft_account") or {}).get("provider"))[1] + ".",
             "pay_more": "Payment account saved.",
             "channel": "Add me as an administrator of your channel, then send its @username here "
                        "(or forward any post from it).",
@@ -94,6 +111,11 @@ class SetupFlow:
     async def on_message(self, shop, chat_id, message):
         step = shop["setup_step"]
         text = (message.get("text") or "").strip()
+        if message.get("photo") and step != "channel":
+            shop["logo_file_id"] = message["photo"][-1]["file_id"]
+            await self.db.save_shop(shop)
+            await self.tg.send_message(chat_id, "Shop picture saved.")
+            return await self.ask(shop, chat_id)
         if step == "channel":
             origin = (message.get("forward_origin") or {}).get("chat")
             ref = origin["id"] if origin else None
@@ -105,9 +127,10 @@ class SetupFlow:
         if step in ("languages", "pay_provider", "pay_more") or not text or text.startswith("/"):
             return await self.ask(shop, chat_id)
         if step == "name":
-            if not 2 <= len(text) <= 60:
-                return await self.tg.send_message(chat_id, "Please use 2 to 60 characters.")
+            if not 2 <= len(text) <= 60 or not any(c.isalpha() for c in text):
+                return await self.tg.send_message(chat_id, "A shop name needs 2 to 60 characters, including letters.")
             shop["shop_name"] = text
+            await self.tg.send_message(chat_id, "Optional: send a profile picture for your shop now, or just answer the next question.")
         elif step == "phone":
             phone = normalize_phone(text)
             if not phone:
@@ -120,11 +143,14 @@ class SetupFlow:
                 return await self.tg.send_message(chat_id, "Please send only a number, for example 100 or 0.")
             shop["delivery_fee"] = text
         elif step == "pay_holder":
-            shop["draft_account"]["holder"] = text[:80]
+            if not is_person_name(text):
+                return await self.tg.send_message(chat_id, "Please write the holder's name in letters, without numbers.")
+            shop["draft_account"]["holder"] = text
         elif step == "pay_number":
             number = re.sub(r"[\s\-]", "", text)
-            if not re.fullmatch(r"\+?\d{9,16}", number):
-                return await self.tg.send_message(chat_id, "Please send 9 to 16 digits.")
+            pattern, hint = account_rule(shop["draft_account"].get("provider"))
+            if not re.fullmatch(pattern, number):
+                return await self.tg.send_message(chat_id, f"That doesn't look right. Send {hint}.")
             account = shop.pop("draft_account")
             account["number"] = number
             shop["payment_accounts"].append(account)

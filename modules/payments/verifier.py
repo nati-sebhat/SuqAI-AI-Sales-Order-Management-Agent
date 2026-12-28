@@ -133,6 +133,21 @@ def _receiver_matches_shop(
     return False
 
 
+def _verified_receiver(shop: dict[str, Any] | None, provider: str, data: dict[str, Any]) -> bool:
+    """True only if the verifier's own data names one of the shop's accounts."""
+    accounts = (shop or {}).get("payment_accounts") or []
+    holders = {" ".join(str(a.get("account_holder_name") or "").lower().split()) for a in accounts} - {""}
+    for key, value in data.items():
+        low = key.lower()
+        if not value or not any(w in low for w in ("receiver", "credited", "recipient")):
+            continue
+        if "name" in low and " ".join(str(value).lower().split()) in holders:
+            return True
+        if _receiver_matches_shop(shop, provider, str(value)):
+            return True
+    return False
+
+
 async def _default_http_post(
     url: str,
     json_payload: dict[str, Any],
@@ -376,48 +391,44 @@ async def verify_and_route_payment(
     # 4. Optional auto-verification (strictly disabled when ENABLE_AUTO_VERIFY=false)
     auto_verify_note: str | None = None
     if cfg.enable_auto_verify and cfg.verify_api_url:
-        if has_ref and provider_norm and amount_match is True and receiver_match is True:
+        # Only the verifier's answer counts: a screenshot can be edited.
+        provider = provider_norm
+        accounts = (shop or {}).get("payment_accounts") or []
+        if not provider and len(accounts) == 1:
+            provider = _normalize_provider(accounts[0].get("provider"))
+        if has_ref and provider:
             poster = http_post if http_post is not None else _default_http_post
             headers: dict[str, str] = {"Content-Type": "application/json"}
             if cfg.verify_api_key:
-                headers["Authorization"] = f"Bearer {cfg.verify_api_key}"
+                headers["x-api-key"] = cfg.verify_api_key
+                headers["Idempotency-Key"] = f"{order.order_id}-{tx_ref_norm}"
             try:
                 resp = await poster(
                     cfg.verify_api_url,
-                    {
-                        "provider": provider_norm,
-                        "transaction_ref": tx_ref_norm,
-                        "expected_amount": str(expected_total),
-                        "currency": currency,
-                    },
+                    {"bank": provider.lower(), "reference": tx_ref_norm},
                     headers,
                 )
-                api_status = str(resp.get("status") or "").strip().lower()
-                api_verified = resp.get("verified") is True or api_status in _VERIFIED_STATUSES
-                api_amount = _to_decimal(resp.get("amount")) if resp.get("amount") is not None else None
-                if api_verified and (api_amount is None or api_amount == expected_total):
-                    ok = await _finalize_paid_order(
-                        db=db,
-                        telegram=telegram,
-                        shop_id=order.shop_id,
-                        order_id=order.order_id,
-                        buyer_telegram_id=order.buyer_telegram_id,
-                        owner_telegram_id=owner_id,
-                        provider_ref_key=provider_ref_key,
-                        payment_status="auto_verified",
-                        reviewed_by=None,
-                    )
-                    if ok:
-                        return {
-                            "status": "auto_verified",
-                            "provider_ref_key": provider_ref_key,
-                        }
-                auto_verify_note = "Could not confirm automatically; manual review needed."
+                data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+                logger.info("Verifier status=%s fields=%s", resp.get("status"), sorted(data))
+                verified = str(resp.get("status") or "").strip().lower() in _VERIFIED_STATUSES
+                paid = _to_decimal(data.get("amount"))
+                if not verified:
+                    auto_verify_note = "The verifier did NOT confirm this reference. Check your account."
+                elif paid != expected_total:
+                    auto_verify_note = f"Verifier found the payment, but the amount is {paid}."
+                elif not _verified_receiver(shop, provider, data):
+                    auto_verify_note = "Verifier confirmed the amount, but not that you received it."
+                elif await _finalize_paid_order(
+                    db=db, telegram=telegram, shop_id=order.shop_id, order_id=order.order_id,
+                    buyer_telegram_id=order.buyer_telegram_id, owner_telegram_id=owner_id,
+                    provider_ref_key=provider_ref_key, payment_status="auto_verified", reviewed_by=None,
+                ):
+                    return {"status": "auto_verified", "provider_ref_key": provider_ref_key}
             except Exception as exc:
                 logger.warning("Auto-verify call failed for %s: %s", order.order_id, exc)
                 auto_verify_note = "Verification service unavailable; manual review needed."
         else:
-            auto_verify_note = "Skipped automatic check (missing or mismatched receipt fields)."
+            auto_verify_note = "Skipped automatic check (no reference or provider)."
 
     # 5. Stage seller approval PendingAction (keeps callback_data well under 64 bytes)
     action_id = f"pay_{uuid.uuid4().hex[:12]}"

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.models import CartItem, Order
 from app.telegram_client import TelegramAPIError
+from modules.seller_onboarding.setup_flow import is_person_name
 from modules.orders.fulfillment import send_seller_order_card
 
 if TYPE_CHECKING:
@@ -377,8 +378,8 @@ async def handle_checkout_message(
         return True
 
     if step == "name":
-        if not 2 <= len(text) <= 80:
-            await telegram.send_message(buyer_telegram_id, "Please send your full name (2-80 characters).")
+        if not is_person_name(text):
+            await telegram.send_message(buyer_telegram_id, "Please send your name in letters, without numbers.")
             return True
         checkout.update(buyer_name=text, step="phone")
         reply = "Thanks. What is your phone number? (e.g. 0911234567)"

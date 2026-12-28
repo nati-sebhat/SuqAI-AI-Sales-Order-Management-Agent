@@ -28,6 +28,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from adapters.dynamodb import DynamoDBAdapter
+from modules.customer_agent import waitlist
 from app.callbacks import dispatch_callback
 from app.config import Settings
 from app.telegram_client import TelegramClient
@@ -340,11 +341,19 @@ async def _handle_buyer_start_deep_link(
             else:
                 lines.append(f"Selected item: {name}")
 
-    lines.append("I am an AI assistant. Ask about products, send /checkout to order, /orders to track, or /human to reach the seller.")
+    title = f"SUQ AI · {shop_name}"
+    if (db.get_shop(shop_id) or {}).get("logo_file_id"):
+        try:
+            await telegram.send_photo(sender_id, db.get_shop(shop_id)["logo_file_id"], caption=title)
+        except Exception:
+            logger.warning("Could not send the shop picture.", exc_info=True)
+    else:
+        lines.insert(0, f"**{title}**")
+    lines.append(f"I am the {shop_name} Assistant, an AI. Ask about products, send /checkout to order, /orders to track, or /human to reach the seller.")
     if is_seller:
         lines.append("(Preview mode active — send /testbuyer to return to seller mode.)")
 
-    await telegram.send_message(sender_id, "\n".join(lines))
+    await telegram.send_message(sender_id, "\n".join(lines), reply_markup={"keyboard": [["/menu", "/checkout"], ["/cart", "/orders"]], "resize_keyboard": True})
     return {
         "status": "ok",
         "route": "buyer_deep_link",
@@ -353,7 +362,27 @@ async def _handle_buyer_start_deep_link(
     }
 
 
-async def route_update(
+async def route_update(update, settings, db, telegram, *args, **kwargs):
+    """Route one update, then message buyers whose awaited item is now in stock."""
+    message = update.get("message") or {}
+    sender = ((message or update.get("callback_query") or {}).get("from") or {}).get("id")
+    if (message.get("caption") or "").strip() == "/logo" and message.get("photo"):
+        own = db.get_shop_by_owner(sender)
+        if own:
+            db.put_shop({**own, "logo_file_id": message["photo"][-1]["file_id"]})
+            await telegram.send_message(sender, "Shop picture updated.")
+            return {"status": "ok", "route": "logo"}
+    result = await _route_update(update, settings, db, telegram, *args, **kwargs)
+    try:
+        own = db.get_shop_by_owner(sender) if sender else None
+        if own and own.get("waitlist"):
+            await waitlist.notify(db, telegram, own["shop_id"])
+    except Exception:
+        logger.warning("Back-in-stock check failed.", exc_info=True)
+    return result
+
+
+async def _route_update(
     update: dict[str, Any],
     settings: Settings,
     db: DynamoDBAdapter,
@@ -450,6 +479,7 @@ async def route_update(
             await telegram.send_message(
                 sender_id,
                 "Buyer preview mode enabled. You are now chatting as a buyer in your shop. Send /testbuyer again to return to seller mode.",
+                reply_markup={"keyboard": [["/menu", "/cart"], ["/checkout", "/testbuyer"]], "resize_keyboard": True},
             )
         else:
             _save_session(
@@ -462,6 +492,7 @@ async def route_update(
             await telegram.send_message(
                 sender_id,
                 "Exited buyer preview mode. You are back in seller mode.",
+                reply_markup=__import__("modules.seller_ops.commands", fromlist=["MENU"]).MENU,
             )
         return {"status": "ok", "route": "testbuyer_toggle", "testbuyer_mode": new_mode}
 
@@ -673,7 +704,7 @@ async def route_update(
             unimplemented_text="Order tracking is not available yet.",
         )
 
-    if command in ("/human", "/review"):
+    if command in ("/human", "/review", "/menu", "/cart", "/clearcart", "/howtopay"):
         from modules.customer_agent.commands import handle_buyer_command
 
         await handle_buyer_command(active_shop_id, sender_id, command, cmd_arg, db=db, telegram=telegram)

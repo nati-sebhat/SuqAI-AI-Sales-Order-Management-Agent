@@ -16,6 +16,7 @@ from mangum import Mangum
 from adapters.dynamodb import DynamoDBAdapter
 from app.config import Settings, get_settings
 from app.router import route_update
+from app.webedit import build_router
 from app.telegram_client import TelegramClient
 
 settings: Settings = get_settings()
@@ -100,6 +101,10 @@ def _get_ai_clients(cfg: Settings) -> tuple[Any | None, Any | None, Any | None]:
         _ai, _vector_store, _embed_fn = _build_ai_clients(cfg)
         _ai_clients_ready = True
     return _ai, _vector_store, _embed_fn
+
+
+app.include_router(build_router(lambda: _get_clients(settings)[0], lambda: _get_ai_clients(settings), settings.telegram_bot_token,
+                                lambda: _get_clients(settings)[1]))
 
 
 @app.get("/health")
