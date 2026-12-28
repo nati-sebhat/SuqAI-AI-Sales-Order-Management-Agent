@@ -15,7 +15,6 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
-from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 
@@ -524,9 +523,10 @@ class DynamoDBAdapter:
             raise
 
     @staticmethod
-    def _serialize_transaction_values(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        serializer = TypeSerializer()
-        return {key: serializer.serialize(value) for key, value in values.items()}
+    def _serialize_transaction_values(values: dict[str, Any]) -> dict[str, Any]:
+        # resource.meta.client converts Python values to DynamoDB types itself,
+        # so converting here would do it twice and cancel every transaction.
+        return dict(values)
 
     def complete_checkout_transaction(
         self,

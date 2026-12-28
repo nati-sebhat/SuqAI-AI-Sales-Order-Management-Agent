@@ -96,6 +96,15 @@ def _normalize_provider(raw: str | None) -> str:
     return aliases.get(cleaned, cleaned)
 
 
+def _masked_match(receiver_account: str, account_digits: str) -> bool:
+    """True if a masked number like 1********6789 fits the shop's account."""
+    masked = re.sub(r"[\s\-]", "", receiver_account)
+    if not re.fullmatch(r"\d*[*xX•]+\d+", masked):
+        return False
+    start, end = re.split(r"[*xX•]+", masked)
+    return len(end) >= 4 and account_digits.startswith(start) and account_digits.endswith(end)
+
+
 def _receiver_matches_shop(
     shop: dict[str, Any] | None,
     provider_norm: str,
@@ -124,13 +133,10 @@ def _receiver_matches_shop(
         if not acct_digits:
             continue
         acct_provider = _normalize_provider(str(acct.get("provider") or ""))
-        digits_match = acct_digits == target_digits or (
-            len(target_digits) >= 4
-            and acct_digits.endswith(target_digits)
-            and "*" in receiver_account
-        )
+        digits_match = acct_digits == target_digits or _masked_match(receiver_account, acct_digits)
         exact = acct_digits == target_digits
-        if digits_match and (exact or not provider_norm or not acct_provider or acct_provider == provider_norm):
+        masked_bank = "*" in receiver_account and len(target_digits) >= 5
+        if digits_match and (exact or masked_bank or not provider_norm or not acct_provider or acct_provider == provider_norm):
             return True
     return False
 
