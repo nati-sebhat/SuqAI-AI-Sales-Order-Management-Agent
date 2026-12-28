@@ -36,6 +36,7 @@ CallbackHandler = Callable[..., Awaitable[Any]]
 CALLBACK_ROUTES: dict[str, tuple[str, str]] = {
     "sls:": ("app.router", "handle_seller_shop_callback"),
     "onb:": ("modules.seller_onboarding.setup_flow", "handle_onboarding_callback"),
+    "ing:exhelp:": ("modules.seller_onboarding.export_guide", "handle_export_guide_callback"),
     "ing:": ("modules.seller_onboarding.batch_importer", "handle_import_callback"),
     "cust:": ("modules.customer_agent.handoff", "handle_customer_callback"),
     "stk:": ("modules.seller_ops.stock_menu", "handle_stock_callback"),

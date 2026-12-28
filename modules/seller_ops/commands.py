@@ -9,6 +9,7 @@ from decimal import Decimal
 
 from app.webedit import make_token
 from modules.orders.fulfillment import send_seller_order_card
+from modules.seller_onboarding.export_guide import EXPORT_GUIDE_BUTTON
 
 SERVICES = {"chat": "AI chat", "ordering": "Ordering", "reviews": "Reviews"}
 _EARNED = {"paid", "accepted", "out_for_delivery", "completed"}
@@ -24,7 +25,7 @@ _UPLOAD_HELP = (
     "Add products in any of these ways:\n\n"
     "1. Forward product posts from your channel to me.\n"
     "2. Channel history: in Telegram Desktop open your channel, Export chat history, "
-    "choose JSON, then send me result.json.\n"
+    "choose JSON, then send me a .zip (with photos) or result.json.\n"
     "3. Send a .csv file whose first line is: name,price,stock,description\n\n"
     "I show you a list first. Nothing is saved until you tap Save All."
 )
@@ -67,8 +68,10 @@ async def handle_seller_command(shop: dict, seller_id: int, command: str | None,
     if command not in ("/menu", "/edit", "/orders", "/lowstock", "/shopname", "/upload", "/services", "/pause", "/resume", "/deliveryfee", "/report"):
         return False
     if command in ("/menu", "/upload"):
-        text = _UPLOAD_HELP if command == "/upload" else "Choose an option below."
-        await telegram.send_message(seller_id, text, reply_markup=MENU)
+        if command == "/upload":
+            await telegram.send_message(seller_id, _UPLOAD_HELP, reply_markup=EXPORT_GUIDE_BUTTON)
+        else:
+            await telegram.send_message(seller_id, "Choose an option below.", reply_markup=MENU)
         return True
     shop = dict(shop)
     shop_id = shop["shop_id"]
