@@ -249,6 +249,7 @@ async def handle_result_json_upload(
 ) -> None:
     """Router entrypoint for Telegram Desktop result.json catalog imports."""
     from .bridge import build_ports
+    from .export_guide import EXPORT_GUIDE_BUTTON
     from .json_import import MAX_BYTES, parse_csv, parse_export
     from .parser import parse_product
 
@@ -260,10 +261,10 @@ async def handle_result_json_upload(
     is_csv = file_name.lower().endswith(".csv")
     is_zip = file_name.lower().endswith(".zip")
     if not is_csv and not is_zip and not file_name.lower().endswith(".json"):
-        await telegram.send_message(seller_telegram_id, "Please send a .zip of your JSON export, result.json or a .csv file.")
+        await telegram.send_message(seller_telegram_id, "Please send a .zip of your JSON export, result.json or a .csv file.", reply_markup=EXPORT_GUIDE_BUTTON)
         return
     if int(document.get("file_size") or 0) > (MAX_ZIP_BYTES if is_zip else MAX_BYTES):
-        await telegram.send_message(seller_telegram_id, "The file is too big (ZIP: 20 MB, others: 2 MB). Export a shorter date range.")
+        await telegram.send_message(seller_telegram_id, "The file is too big (ZIP: 20 MB, others: 2 MB). Export a shorter date range.", reply_markup=EXPORT_GUIDE_BUTTON)
         return
 
     file_id = str(document.get("file_id") or "")
@@ -280,7 +281,7 @@ async def handle_result_json_upload(
         else:
             items = parse_csv(raw) if is_csv else parse_export(raw, parse_product)
     except ValueError as error:
-        await telegram.send_message(seller_telegram_id, str(error))
+        await telegram.send_message(seller_telegram_id, str(error), reply_markup=EXPORT_GUIDE_BUTTON)
         return
     except Exception:
         logging.getLogger(__name__).exception("Catalog import failed for shop %s", shop_id)
@@ -288,7 +289,7 @@ async def handle_result_json_upload(
         return
 
     if not items:
-        await telegram.send_message(seller_telegram_id, "I found no products from the last 60 days.")
+        await telegram.send_message(seller_telegram_id, "I found no products from the last 60 days.", reply_markup=EXPORT_GUIDE_BUTTON)
         return
 
     db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
