@@ -488,6 +488,40 @@ _PROMPTS = {
     "/deliveryfee": "Write the delivery fee in birr (0 if free) and send it.",
 }
 _PROMPT_COMMANDS = {question: name for name, question in _PROMPTS.items()}
+_MAX_SHOPS_PER_SELLER = 5
+
+
+async def _start_new_shop(db, telegram, sender_id, args, kwargs):
+    """/newshop: open another shop for a seller who already has one, and select it."""
+    shops = list_owned_shops(db, sender_id)
+    if not shops:
+        await telegram.send_message(sender_id, "Send /start to register your first shop.")
+        return
+    unfinished = next((s for s in shops if s.get("status") == "setup"), None)
+    if unfinished is None and len(shops) >= _MAX_SHOPS_PER_SELLER:
+        await telegram.send_message(sender_id, f"You can have up to {_MAX_SHOPS_PER_SELLER} shops.")
+        return
+    shop = unfinished or {
+        "shop_id": uuid.uuid4().hex[:8], "owner_telegram_id": sender_id, "status": "setup",
+        "setup_step": "name", "currency": "ETB", "payment_accounts": [], "daily_msg_count": 0,
+    }
+    if unfinished is None:
+        db.put_shop(shop)
+    _save_session(
+        db, sender_id, selected_seller_shop_id=shop["shop_id"], testbuyer_mode=False,
+        active_shop_id=None, pending_product_id=None, pending_stock_product_id=None,
+        pending_stock_shop_id=None,
+    )
+    await telegram.send_message(
+        sender_id,
+        "Let's set up your new shop. It needs its own Telegram channel. "
+        "Send /shops to switch between shops.",
+    )
+    from modules.seller_onboarding.bridge import build_ports
+    from modules.seller_onboarding.setup_flow import SetupFlow
+
+    db_port, vec_port = build_ports(db, vector_store=kwargs.get("vector_store"), embed_fn=kwargs.get("embed_fn"))
+    await SetupFlow(telegram, db_port, vec_port).ask(shop, sender_id)
 
 
 async def route_update(update, settings, db, telegram, *args, **kwargs):
@@ -495,21 +529,26 @@ async def route_update(update, settings, db, telegram, *args, **kwargs):
     message = update.get("message") or {}
     sender = ((message or update.get("callback_query") or {}).get("from") or {}).get("id")
     if (message.get("caption") or "").strip() == "/logo" and message.get("photo"):
-        own = db.get_shop_by_owner(sender)
+        own = resolve_selected_shop(db, sender) if sender else None
         if own:
             db.put_shop({**own, "logo_file_id": message["photo"][-1]["file_id"]})
             await telegram.send_message(sender, "Shop picture updated.")
             return {"status": "ok", "route": "logo"}
     name, arg = _parse_command(str(message.get("text") or "").strip())
-    if name in _PROMPTS and not arg and (name == "/review" or (sender and db.get_shop_by_owner(sender))):
+    private = (message.get("chat") or {}).get("type") == "private"
+    if name == "/newshop" and sender and private:
+        await _start_new_shop(db, telegram, sender, args, kwargs)
+        return {"status": "ok", "route": "new_shop"}
+    if name in _PROMPTS and not arg and (name == "/review" or (sender and list_owned_shops(db, sender))):
         if (message.get("chat") or {}).get("type") == "private":
             await telegram.send_message(sender, _PROMPTS[name], reply_markup={"force_reply": True})
             return {"status": "ok", "route": "prompt"}
     result = await _route_update(update, settings, db, telegram, *args, **kwargs)
     try:
-        own = db.get_shop_by_owner(sender) if sender and result.get("route") != "handoff_relay" else None
-        if own and own.get("waitlist"):
-            await waitlist.notify(db, telegram, own["shop_id"])
+        owned = list_owned_shops(db, sender) if sender and result.get("route") != "handoff_relay" else []
+        for own in owned:
+            if (db.get_shop(own["shop_id"]) or {}).get("waitlist"):
+                await waitlist.notify(db, telegram, own["shop_id"])
     except Exception:
         logger.warning("Back-in-stock check failed.", exc_info=True)
     return result

@@ -21,7 +21,7 @@ import httpx
 from adapters.dynamodb import DynamoDBAdapter
 from app.config import Settings, get_settings
 from app.models import Order, OrderStatus, PendingAction, ReceiptExtraction
-from app.seller_shop import resolve_selected_shop, shop_is_owned_by
+from app.seller_shop import shop_is_owned_by
 from app.telegram_client import TelegramAPIError, TelegramClient
 from modules.orders.fulfillment import send_seller_order_card
 
@@ -484,6 +484,7 @@ async def verify_and_route_payment(
                 ):
                     if owner_id is not None and receipt_photo_file_id:
                         proof = (
+                            f"Shop: {shop.get('shop_name') or order.shop_id}\n"
                             f"Payment auto-verified — Order {order.order_id}\n"
                             f"Buyer: {order.buyer_name} ({order.buyer_phone})\n"
                             f"Amount: {_format_etb(paid)} {currency}\n"
@@ -536,6 +537,7 @@ async def verify_and_route_payment(
             receiver_match=receiver_match,
             auto_verify_note=auto_verify_note,
         )
+        card = f"Shop: {shop.get('shop_name') or order.shop_id}\n{card}"
         await _send_with_proof(telegram, owner_id, receipt_photo_file_id, card, keyboard)
 
     await telegram.send_message(
@@ -580,12 +582,7 @@ async def handle_payment_callback(
         return
     shop_id = str(pending.get("shop_id") or "")
     shop = db.get_shop(shop_id) if shop_id else None
-    selected_shop = resolve_selected_shop(db, sender_id)
-    if (
-        not shop_is_owned_by(shop, sender_id)
-        or not isinstance(selected_shop, dict)
-        or str(selected_shop.get("shop_id") or "") != shop_id
-    ):
+    if not shop_is_owned_by(shop, sender_id):
         await _safe_answer(telegram, callback_id, text="You cannot review this payment.", show_alert=True)
         return
 
