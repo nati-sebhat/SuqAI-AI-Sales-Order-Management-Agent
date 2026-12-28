@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 
 _SESSION_SHOP_ID = "SYS#SESSION"
 _SESSION_TTL_SECONDS = 7 * 24 * 3600
-_SESSION_SAVE_ATTEMPTS = 3
 _SET_INPUT_TTL_SECONDS = 10 * 60
 _PAGE_SIZE = 5
 _MAX_STOCK_QTY = 999_999
@@ -151,53 +150,25 @@ def _load_session(db: DynamoDBAdapter, user_id: int) -> dict[str, Any]:
     return dict(state) if isinstance(state, dict) else {}
 
 
-def _save_session(
-    db: DynamoDBAdapter,
-    user_id: int,
-    *,
-    updates: dict[str, Any] | None = None,
-    remove_fields: tuple[str, ...] = (),
-    expected_fields: dict[str, tuple[bool, Any]] | None = None,
-) -> bool:
-    for _ in range(_SESSION_SAVE_ATTEMPTS):
-        current = db.get_conversation_state(_SESSION_SHOP_ID, user_id)
-        payload = dict(current) if isinstance(current, dict) else {}
-        if expected_fields and any(
-            (key in payload, payload.get(key)) != expected
-            for key, expected in expected_fields.items()
-        ):
-            return False
-        payload.setdefault("mode", "bot")
-        payload.setdefault("cart", [])
-        payload.setdefault("history", [])
-        payload.update(updates or {})
-        for key in remove_fields:
-            payload.pop(key, None)
-        payload["shop_id"] = _SESSION_SHOP_ID
-        payload["buyer_telegram_id"] = user_id
-        payload["ttl"] = int(time.time()) + _SESSION_TTL_SECONDS
-        if db.put_conversation_state_if_unchanged(payload):
-            return True
-    raise RuntimeError("Seller session changed repeatedly; retry the stock edit.")
+def _save_session(db: DynamoDBAdapter, user_id: int, state: dict[str, Any]) -> None:
+    payload = dict(state)
+    payload.setdefault("mode", "bot")
+    payload.setdefault("cart", [])
+    payload.setdefault("history", [])
+    payload["shop_id"] = _SESSION_SHOP_ID
+    payload["buyer_telegram_id"] = user_id
+    payload["ttl"] = int(time.time()) + _SESSION_TTL_SECONDS
+    db.put_conversation_state(payload)
 
 
 def _clear_pending_stock_edit(db: DynamoDBAdapter, user_id: int, session: dict[str, Any]) -> None:
-    pending_fields = (
-        "pending_stock_product_id",
-        "pending_stock_shop_id",
-        "pending_stock_expires_at",
-    )
-    expected_fields = {key: (key in session, session.get(key)) for key in pending_fields}
-    changed = any(key in session for key in pending_fields)
-    for key in pending_fields:
-        session.pop(key, None)
+    changed = False
+    for key in ("pending_stock_product_id", "pending_stock_shop_id", "pending_stock_expires_at"):
+        if key in session:
+            session.pop(key, None)
+            changed = True
     if changed:
-        _save_session(
-            db,
-            user_id,
-            remove_fields=pending_fields,
-            expected_fields=expected_fields,
-        )
+        _save_session(db, user_id, session)
 
 
 def _set_product_stock_qty(
@@ -364,15 +335,10 @@ async def handle_stock_callback(
             await answer("Product not found.", show_alert=True)
             return
         session = _load_session(db, sender_id)
-        _save_session(
-            db,
-            sender_id,
-            updates={
-                "pending_stock_product_id": product_id,
-                "pending_stock_shop_id": shop_id,
-                "pending_stock_expires_at": int(time.time()) + _SET_INPUT_TTL_SECONDS,
-            },
-        )
+        session["pending_stock_product_id"] = product_id
+        session["pending_stock_shop_id"] = shop_id
+        session["pending_stock_expires_at"] = int(time.time()) + _SET_INPUT_TTL_SECONDS
+        _save_session(db, sender_id, session)
         await answer()
         name = str(product.get("name") or product_id)
         current_qty = _parse_stock_int(product.get("stock_qty"))

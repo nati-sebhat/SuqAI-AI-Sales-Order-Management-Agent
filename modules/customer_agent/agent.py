@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from adapters.bedrock import BedrockAdapter
+from adapters.catalog_search import CatalogSearch
 from adapters.dynamodb import DynamoDBAdapter
 from adapters.s3_vectors import S3VectorAdapter
 from app.config import Settings, get_settings
@@ -522,6 +523,19 @@ def _save_history_turn(
     )
 
 
+async def _send_product_photos(telegram, db, shop_id: str, buyer_id: int, reply: str) -> None:
+    """Show photos of up to 2 products the reply names. A failure never affects the chat."""
+    try:
+        named = [
+            p for p in db.list_products(shop_id)
+            if p.get("photo_file_id") and str(p.get("name", "")).lower() in reply.lower()
+        ]
+        for product in named[:2]:
+            await telegram.send_photo(buyer_id, product["photo_file_id"], caption=str(product["name"]))
+    except Exception:
+        logger.warning("Could not send product photos for shop_id=%s", shop_id, exc_info=True)
+
+
 async def run_customer_agent(
     shop_id: str,
     buyer_telegram_id: int,
@@ -558,11 +572,15 @@ async def run_customer_agent(
         embed_model_id=active_settings.bedrock_embed_model_id,
         embed_dimensions=active_settings.bedrock_embed_dimensions,
     )
-    s3_adapter = vector_store or S3VectorAdapter(
-        bucket_name=active_settings.s3_bucket_name,
-        cache_dir=active_settings.vector_cache_dir,
-        region_name=active_settings.aws_region,
-    )
+    s3_adapter = vector_store
+    if s3_adapter is None and active_settings.s3_bucket_name.strip():
+        s3_adapter = S3VectorAdapter(
+            bucket_name=active_settings.s3_bucket_name,
+            cache_dir=active_settings.vector_cache_dir,
+            region_name=active_settings.aws_region,
+        )
+    if s3_adapter is None:
+        s3_adapter = CatalogSearch(db_adapter)
 
     user_text = _extract_user_text(message)
     if not user_text:
@@ -582,6 +600,13 @@ async def run_customer_agent(
 
     if shop.get("status") == "paused":
         await tg_client.send_message(buyer_telegram_id, _fallback_text(user_text, "paused"))
+        return
+
+    if not (shop.get("services") or {}).get("chat", True):
+        await tg_client.send_message(
+            buyer_telegram_id,
+            "Automated replies are off for this shop. Send /human to reach the seller, or /checkout to order.",
+        )
         return
 
     pending_product_id: str | None = None
@@ -715,3 +740,4 @@ async def run_customer_agent(
             )
 
     await tg_client.send_message(buyer_telegram_id, reply_text)
+    await _send_product_photos(tg_client, db_adapter, shop_id, buyer_telegram_id, reply_text)

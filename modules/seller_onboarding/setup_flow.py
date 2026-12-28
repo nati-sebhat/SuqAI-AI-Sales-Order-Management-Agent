@@ -2,7 +2,7 @@
 import re
 import uuid
 
-STEPS = ["name", "languages", "phone", "delivery", "pay_provider", "pay_holder", "pay_number", "pay_more", "channel"]
+STEPS = ["name", "languages", "phone", "delivery", "delivery_fee", "pay_provider", "pay_holder", "pay_number", "pay_more", "channel"]
 PROVIDERS = {"telebirr": "Telebirr", "cbe": "CBE", "awash": "Awash", "boa": "Abyssinia"}
 LANGS = {"en": ["en"], "am": ["am"], "both": ["en", "am"]}
 ADMIN = ("administrator", "creator")
@@ -48,6 +48,7 @@ class SetupFlow:
             "languages": "Which languages should the bot use with buyers? (Currency is ETB.)",
             "phone": "What is your contact phone number? Example: 0911234567",
             "delivery": "Describe your delivery and pickup rules (areas, fees, pickup place).",
+            "delivery_fee": "What is your delivery fee in birr? Send a number (0 if free).",
             "pay_provider": "How do you receive payments?",
             "pay_holder": "What is the account holder's full name?",
             "pay_number": "What is the account or wallet number?",
@@ -114,6 +115,10 @@ class SetupFlow:
             shop["contact_phone"] = phone
         elif step == "delivery":
             shop["delivery_rules"] = text[:2000]
+        elif step == "delivery_fee":
+            if not re.fullmatch(r"\d{1,5}(\.\d{1,2})?", text):
+                return await self.tg.send_message(chat_id, "Please send only a number, for example 100 or 0.")
+            shop["delivery_fee"] = text
         elif step == "pay_holder":
             shop["draft_account"]["holder"] = text[:80]
         elif step == "pay_number":

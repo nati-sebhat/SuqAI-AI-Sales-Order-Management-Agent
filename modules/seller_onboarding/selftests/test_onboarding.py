@@ -36,6 +36,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         await self.tap("onb:lang:both", user)
         await self.say("0911234567", user)
         await self.say("Bole 150 birr, pickup at Piassa", user)
+        await self.say("150", user)
         await self.tap("onb:pay:telebirr", user)
         await self.say("Abebe Kebede", user)
         await self.say("0911234567", user)
