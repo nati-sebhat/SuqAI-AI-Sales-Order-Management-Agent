@@ -154,6 +154,7 @@ class ReceiptExtraction(BaseModel):
     provider: str | None = None
     transaction_ref: str | None = None
     amount: MoneyDecimal | None = None
+    service_fee: MoneyDecimal | None = None
     receiver_account: str | None = None
     receiver_name: str | None = None
     timestamp: str | None = None

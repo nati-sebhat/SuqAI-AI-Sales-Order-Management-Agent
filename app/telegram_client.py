@@ -6,6 +6,9 @@ Bot token is read from environment config; bot username is fetched dynamically v
 
 from __future__ import annotations
 
+import html
+import re
+
 from decimal import Decimal
 from typing import Any
 
@@ -25,6 +28,15 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     return value
+
+
+def _rich(text: str) -> tuple[str, str | None]:
+    """Convert the AI's Markdown bold and bullets into what Telegram can show."""
+    text = re.sub(r"(?m)^(\s*)[*-] +", "\\1\u2022 ", text)
+    if not re.search(r"\*\*.+?\*\*", text):
+        return text, None
+    safe = html.escape(text, quote=False)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe), "HTML"
 
 
 class TelegramClient:
@@ -128,6 +140,8 @@ class TelegramClient:
         reply_to_message_id: int | None = None,
     ) -> dict[str, Any]:
         """Send a text message to a Telegram user, group, or channel."""
+        if parse_mode is None:
+            text, parse_mode = _rich(text)
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup

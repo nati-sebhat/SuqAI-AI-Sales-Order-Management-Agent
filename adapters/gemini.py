@@ -337,7 +337,8 @@ class GeminiAdapter:
         ocr_prompt = prompt or (
             "Extract Ethiopian bank or mobile-money payment receipt fields. "
             "Return ONLY a valid JSON object (no markdown fences or extra text) with keys: "
-            "provider, transaction_ref, amount, receiver_account, receiver_name, timestamp, "
+            "provider (the app or bank that SENT the money), transaction_ref, amount (the main amount, "
+            "without a minus sign), service_fee (0 if none), receiver_account, receiver_name, timestamp, "
             "is_readable (boolean), raw_notes. Set is_readable=false if blurry or cropped."
         )
         messages = [
