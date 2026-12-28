@@ -7,6 +7,7 @@ Tables: Shops, Products, ConversationState, PendingActions, Orders, Payments, Pr
 from __future__ import annotations
 
 import time
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -14,6 +15,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 
@@ -337,14 +339,283 @@ class DynamoDBAdapter:
         return item
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
-        """Save ConversationState with 7-day TTL."""
+        """Save ConversationState with a fresh revision token and 7-day TTL."""
         item = self._prepare_item(state_data)
         if not item.get("shop_id") or item.get("buyer_telegram_id") is None:
             raise ValueError("state_data must include 'shop_id' and 'buyer_telegram_id'.")
         item["buyer_telegram_id"] = str(item["buyer_telegram_id"])
         item.setdefault("ttl", int(time.time()) + self._CONVERSATION_TTL_SECONDS)
         item["updated_at"] = datetime.now(timezone.utc).isoformat()
+        item["state_revision"] = uuid.uuid4().hex
         self._table("ConversationState").put_item(Item=item)
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        """Compare-and-set a state item; return False only when its revision changed."""
+        item = self._prepare_item(state_data)
+        if not item.get("shop_id") or item.get("buyer_telegram_id") is None:
+            raise ValueError("state_data must include 'shop_id' and 'buyer_telegram_id'.")
+        item["buyer_telegram_id"] = str(item["buyer_telegram_id"])
+        item["ttl"] = int(time.time()) + self._CONVERSATION_TTL_SECONDS
+        item["updated_at"] = datetime.now(timezone.utc).isoformat()
+        expected_revision = item.get("state_revision")
+        item["state_revision"] = uuid.uuid4().hex
+        expression_names = {"#revision": "state_revision"}
+        if expected_revision is None:
+            condition_expression = "attribute_not_exists(#revision)"
+            expression_values: dict[str, Any] = {}
+        else:
+            condition_expression = "#revision = :expected_revision"
+            expression_values = {":expected_revision": expected_revision}
+
+        try:
+            request = {
+                "Item": item,
+                "ConditionExpression": condition_expression,
+                "ExpressionAttributeNames": expression_names,
+            }
+            if expression_values:
+                request["ExpressionAttributeValues"] = expression_values
+            self._table("ConversationState").put_item(**request)
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    @staticmethod
+    def _serialize_transaction_values(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        serializer = TypeSerializer()
+        return {key: serializer.serialize(value) for key, value in values.items()}
+
+    @staticmethod
+    def _is_handoff_condition_failure(exc: ClientError) -> bool:
+        if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+            return False
+        reasons = exc.response.get("CancellationReasons") or []
+        return any(reason.get("Code") == "ConditionalCheckFailed" for reason in reasons)
+
+    def start_handoff_session(
+        self,
+        owner_telegram_id: int,
+        shop_id: str,
+        buyer_telegram_id: int,
+        handoff_session_id: str,
+    ) -> bool:
+        """Atomically claim the seller slot and set the buyer to handoff mode."""
+        if (
+            not isinstance(handoff_session_id, str)
+            or len(handoff_session_id) != 32
+            or any(char not in "0123456789abcdef" for char in handoff_session_id)
+        ):
+            raise ValueError("handoff_session_id must be a 32-character UUID hex string.")
+        now = int(time.time())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        table_name = self._table("ConversationState").name
+        transaction_items = [
+            {
+                "Update": {
+                    "TableName": table_name,
+                    "Key": self._serialize_transaction_values(
+                        {
+                            "shop_id": "SYS#SESSION",
+                            "buyer_telegram_id": str(owner_telegram_id),
+                        }
+                    ),
+                    "UpdateExpression": (
+                        "SET #mode = :handoff, handoff_buyer_id = :buyer_id, "
+                        "handoff_shop_id = :shop_id, handoff_session_id = :handoff_session_id, "
+                        "#ttl = :ttl, "
+                        "updated_at = :updated_at, state_revision = :revision, "
+                        "cart = if_not_exists(cart, :empty), "
+                        "history = if_not_exists(history, :empty)"
+                    ),
+                    "ConditionExpression": (
+                        "attribute_not_exists(handoff_buyer_id) OR #ttl < :now"
+                    ),
+                    "ExpressionAttributeNames": {"#mode": "mode", "#ttl": "ttl"},
+                    "ExpressionAttributeValues": self._serialize_transaction_values(
+                        {
+                            ":handoff": "handoff",
+                            ":buyer_id": buyer_telegram_id,
+                            ":shop_id": shop_id,
+                            ":handoff_session_id": handoff_session_id,
+                            ":ttl": now + self._CONVERSATION_TTL_SECONDS,
+                            ":updated_at": now_iso,
+                            ":revision": uuid.uuid4().hex,
+                            ":empty": [],
+                            ":now": now,
+                        }
+                    ),
+                }
+            },
+            {
+                "Update": {
+                    "TableName": table_name,
+                    "Key": self._serialize_transaction_values(
+                        {
+                            "shop_id": shop_id,
+                            "buyer_telegram_id": str(buyer_telegram_id),
+                        }
+                    ),
+                    "UpdateExpression": (
+                        "SET #mode = :handoff, #ttl = :ttl, updated_at = :updated_at, "
+                        "handoff_session_id = :handoff_session_id, "
+                        "state_revision = :revision, cart = if_not_exists(cart, :empty), "
+                        "history = if_not_exists(history, :empty)"
+                    ),
+                    "ExpressionAttributeNames": {"#mode": "mode", "#ttl": "ttl"},
+                    "ExpressionAttributeValues": self._serialize_transaction_values(
+                        {
+                            ":handoff": "handoff",
+                            ":ttl": now + self._CONVERSATION_TTL_SECONDS,
+                            ":updated_at": now_iso,
+                            ":handoff_session_id": handoff_session_id,
+                            ":revision": uuid.uuid4().hex,
+                            ":empty": [],
+                        }
+                    ),
+                }
+            },
+        ]
+        try:
+            self.resource.meta.client.transact_write_items(TransactItems=transaction_items)
+            return True
+        except ClientError as exc:
+            if self._is_handoff_condition_failure(exc):
+                return False
+            raise
+
+    def finish_handoff_session(
+        self,
+        owner_telegram_id: int,
+        shop_id: str,
+        buyer_telegram_id: int,
+        handoff_session_id: str | None = None,
+    ) -> bool:
+        """Atomically release the matching seller slot and resume that buyer's bot."""
+        now = int(time.time())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        table_name = self._table("ConversationState").name
+        owner_condition = "handoff_buyer_id = :buyer_id AND handoff_shop_id = :shop_id"
+        buyer_condition = "#mode = :handoff"
+        handoff_values: dict[str, Any] = {}
+        if handoff_session_id is None:
+            owner_condition += " AND attribute_not_exists(handoff_session_id)"
+            buyer_condition += " AND attribute_not_exists(handoff_session_id)"
+        else:
+            owner_condition += " AND handoff_session_id = :handoff_session_id"
+            buyer_condition += " AND handoff_session_id = :handoff_session_id"
+            handoff_values[":handoff_session_id"] = handoff_session_id
+        transaction_items = [
+            {
+                "Update": {
+                    "TableName": table_name,
+                    "Key": self._serialize_transaction_values(
+                        {
+                            "shop_id": "SYS#SESSION",
+                            "buyer_telegram_id": str(owner_telegram_id),
+                        }
+                    ),
+                    "UpdateExpression": (
+                        "SET #mode = :bot, #ttl = :ttl, updated_at = :updated_at, "
+                        "state_revision = :revision REMOVE "
+                        "handoff_buyer_id, handoff_shop_id, handoff_session_id"
+                    ),
+                    "ConditionExpression": owner_condition,
+                    "ExpressionAttributeNames": {"#mode": "mode", "#ttl": "ttl"},
+                    "ExpressionAttributeValues": self._serialize_transaction_values(
+                        {
+                            ":bot": "bot",
+                            ":ttl": now + self._CONVERSATION_TTL_SECONDS,
+                            ":updated_at": now_iso,
+                            ":revision": uuid.uuid4().hex,
+                            ":buyer_id": buyer_telegram_id,
+                            ":shop_id": shop_id,
+                            **handoff_values,
+                        }
+                    ),
+                }
+            },
+            {
+                "Update": {
+                    "TableName": table_name,
+                    "Key": self._serialize_transaction_values(
+                        {
+                            "shop_id": shop_id,
+                            "buyer_telegram_id": str(buyer_telegram_id),
+                        }
+                    ),
+                    "UpdateExpression": (
+                        "SET #mode = :bot, #ttl = :ttl, updated_at = :updated_at, "
+                        "state_revision = :revision REMOVE handoff_session_id"
+                    ),
+                    "ConditionExpression": buyer_condition,
+                    "ExpressionAttributeNames": {"#mode": "mode", "#ttl": "ttl"},
+                    "ExpressionAttributeValues": self._serialize_transaction_values(
+                        {
+                            ":bot": "bot",
+                            ":handoff": "handoff",
+                            ":ttl": now + self._CONVERSATION_TTL_SECONDS,
+                            ":updated_at": now_iso,
+                            ":revision": uuid.uuid4().hex,
+                            **handoff_values,
+                        }
+                    ),
+                }
+            },
+        ]
+        try:
+            self.resource.meta.client.transact_write_items(TransactItems=transaction_items)
+            return True
+        except ClientError as exc:
+            if self._is_handoff_condition_failure(exc):
+                return False
+            raise
+
+    def release_handoff_session(
+        self,
+        owner_telegram_id: int,
+        shop_id: str,
+        buyer_telegram_id: int,
+        handoff_session_id: str | None = None,
+    ) -> bool:
+        """Release the active handoff only if it still belongs to this buyer and shop."""
+        now = int(time.time())
+        condition = "handoff_buyer_id = :buyer_id AND handoff_shop_id = :shop_id"
+        values: dict[str, Any] = {
+            ":bot": "bot",
+            ":ttl": now + self._CONVERSATION_TTL_SECONDS,
+            ":updated_at": datetime.now(timezone.utc).isoformat(),
+            ":revision": uuid.uuid4().hex,
+            ":buyer_id": buyer_telegram_id,
+            ":shop_id": shop_id,
+        }
+        if handoff_session_id is None:
+            condition += " AND attribute_not_exists(handoff_session_id)"
+        else:
+            condition += " AND handoff_session_id = :handoff_session_id"
+            values[":handoff_session_id"] = handoff_session_id
+        try:
+            self._table("ConversationState").update_item(
+                Key={
+                    "shop_id": "SYS#SESSION",
+                    "buyer_telegram_id": str(owner_telegram_id),
+                },
+                UpdateExpression=(
+                    "SET #mode = :bot, #ttl = :ttl, updated_at = :updated_at, "
+                    "state_revision = :revision "
+                    "REMOVE handoff_buyer_id, handoff_shop_id, handoff_session_id"
+                ),
+                ConditionExpression=condition,
+                ExpressionAttributeNames={"#mode": "mode", "#ttl": "ttl"},
+                ExpressionAttributeValues=values,
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
 
     def put_pending_action(self, action_data: dict[str, Any]) -> None:
         """Save PendingActions item with 30-minute TTL."""

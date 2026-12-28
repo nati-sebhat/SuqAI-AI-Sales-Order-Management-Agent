@@ -21,6 +21,7 @@ class FakeDB:
         self.products: dict[tuple[str, str], dict[str, Any]] = {}
         self.states: dict[tuple[str, int], dict[str, Any]] = {}
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}
+        self._state_revision = 0
 
     def get_shop(self, shop_id: str) -> dict[str, Any] | None:
         row = self.shops.get(shop_id)
@@ -51,7 +52,23 @@ class FakeDB:
         return dict(row) if row else None
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
-        self.states[(state_data["shop_id"], int(state_data["buyer_telegram_id"]))] = dict(state_data)
+        key = (state_data["shop_id"], int(state_data["buyer_telegram_id"]))
+        self._state_revision += 1
+        saved = dict(state_data)
+        saved["state_revision"] = str(self._state_revision)
+        self.states[key] = saved
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        key = (state_data["shop_id"], int(state_data["buyer_telegram_id"]))
+        current = self.states.get(key)
+        if current is None:
+            if state_data.get("state_revision") is not None:
+                return False
+        elif current.get("state_revision") != state_data.get("state_revision"):
+            return False
+        self.put_conversation_state(state_data)
+        return True
+
 
     def get_order(self, shop_id: str, order_id: str) -> dict[str, Any] | None:
         row = self.orders.get((shop_id, order_id))
