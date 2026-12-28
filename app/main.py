@@ -82,6 +82,8 @@ def _build_ai_clients(cfg: Settings) -> tuple[Any | None, Any | None, Any | None
     if cfg.s3_bucket_name:
         from adapters.s3_vectors import S3VectorAdapter
 
+import utils.transport
+import utils.session
         vector_store = S3VectorAdapter(
             bucket_name=cfg.s3_bucket_name,
             cache_dir=cfg.vector_cache_dir,
