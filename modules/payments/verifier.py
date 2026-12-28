@@ -201,6 +201,50 @@ async def _edit_or_send(
     await telegram.send_message(chat_id, text, reply_markup=reply_markup)
 
 
+_CAPTION_LIMIT = 1024  # Telegram's maximum for a photo or file caption
+
+
+async def _send_with_proof(
+    telegram: TelegramClient,
+    chat_id: int,
+    file_id: str | None,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    """Send the buyer's receipt with the details as its caption; plain text if that fails."""
+    if file_id:
+        # A receipt sent "as a file" cannot be re-sent as a photo, so try both.
+        for name in ("send_photo", "send_document"):
+            send = getattr(telegram, name, None)
+            if send is None:
+                continue
+            try:
+                await send(chat_id, file_id, caption=text[:_CAPTION_LIMIT], reply_markup=reply_markup)
+                return
+            except Exception as exc:
+                logger.warning("%s of receipt failed for chat=%s: %s", name, chat_id, exc)
+    await telegram.send_message(chat_id, text, reply_markup=reply_markup)
+
+
+async def _close_review_card(
+    telegram: TelegramClient,
+    chat_id: int,
+    message_id: int | None,
+    message: dict[str, Any],
+    status: str,
+) -> None:
+    """Show the decision on the review card, keeping the receipt and its details."""
+    caption = message.get("caption")
+    if caption and message_id is not None:
+        keep = str(caption)[: _CAPTION_LIMIT - len(status) - 2]
+        try:
+            await telegram.edit_message_caption(chat_id, message_id, f"{keep}\n\n{status}")
+            return
+        except Exception as exc:
+            logger.debug("edit_message_caption failed (chat=%s): %s", chat_id, exc)
+    await _edit_or_send(telegram, chat_id, message_id, status)
+
+
 def _format_seller_review_card(
     order: Order,
     extraction: ReceiptExtraction,
@@ -438,6 +482,15 @@ async def verify_and_route_payment(
                     buyer_telegram_id=order.buyer_telegram_id, owner_telegram_id=owner_id,
                     provider_ref_key=provider_ref_key, payment_status="auto_verified", reviewed_by=None,
                 ):
+                    if owner_id is not None and receipt_photo_file_id:
+                        proof = (
+                            f"Payment auto-verified — Order {order.order_id}\n"
+                            f"Buyer: {order.buyer_name} ({order.buyer_phone})\n"
+                            f"Amount: {_format_etb(paid)} {currency}\n"
+                            f"Provider: {provider}\n"
+                            f"Reference: {tx_ref_norm}"
+                        )
+                        await _send_with_proof(telegram, owner_id, receipt_photo_file_id, proof)
                     return {"status": "auto_verified", "provider_ref_key": provider_ref_key}
             except Exception as exc:
                 logger.warning("Auto-verify call failed for %s: %s", order.order_id, exc)
@@ -483,7 +536,7 @@ async def verify_and_route_payment(
             receiver_match=receiver_match,
             auto_verify_note=auto_verify_note,
         )
-        await telegram.send_message(owner_id, card, reply_markup=keyboard)
+        await _send_with_proof(telegram, owner_id, receipt_photo_file_id, card, keyboard)
 
     await telegram.send_message(
         order.buyer_telegram_id,
@@ -569,7 +622,7 @@ async def handle_payment_callback(
             return
         await _safe_answer(telegram, callback_id, text="Payment approved.")
         if chat_id is not None:
-            await _edit_or_send(telegram, chat_id, message_id, f"Approved — order {order_id} marked PAID.")
+            await _close_review_card(telegram, chat_id, message_id, message, f"Approved — order {order_id} marked PAID.")
         return
 
     # Reject path: move payment_review -> awaiting_payment so buyer can resubmit
@@ -588,7 +641,7 @@ async def handle_payment_callback(
     await _safe_answer(telegram, callback_id, text="Payment rejected.")
     if chat_id is not None:
         status_note = f"Rejected — order {order_id} reopened for payment." if reverted else f"Rejected — order {order_id} state unchanged."
-        await _edit_or_send(telegram, chat_id, message_id, status_note)
+        await _close_review_card(telegram, chat_id, message_id, message, status_note)
     if buyer_id is not None:
         await telegram.send_message(
             buyer_id,

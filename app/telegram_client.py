@@ -151,12 +151,49 @@ class TelegramClient:
             payload["reply_to_message_id"] = reply_to_message_id
         return await self._post("sendMessage", payload)
 
-    async def send_photo(self, chat_id: int | str, photo: str, caption: str | None = None) -> dict[str, Any]:
+    async def send_photo(
+        self,
+        chat_id: int | str,
+        photo: str,
+        caption: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Send a photo already on Telegram's servers, identified by file_id."""
-        payload: dict[str, Any] = {"chat_id": chat_id, "photo": photo}
+        return await self._send_file("sendPhoto", "photo", chat_id, photo, caption, reply_markup)
+
+    async def send_document(
+        self,
+        chat_id: int | str,
+        document: str,
+        caption: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send a file (PDF or uncompressed image) already on Telegram's servers."""
+        return await self._send_file("sendDocument", "document", chat_id, document, caption, reply_markup)
+
+    async def _send_file(
+        self,
+        method: str,
+        field: str,
+        chat_id: int | str,
+        file_id: str,
+        caption: str | None,
+        reply_markup: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, field: file_id}
         if caption:
+            caption, parse_mode = _rich(caption)
             payload["caption"] = caption
-        return await self._post("sendPhoto", payload)
+            if parse_mode is not None:
+                payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self._post(method, payload)
+
+    async def edit_message_caption(self, chat_id: int | str, message_id: int, caption: str) -> Any:
+        """Replace a photo/file caption; this also removes its inline buttons."""
+        payload = {"chat_id": chat_id, "message_id": message_id, "caption": caption}
+        return await self._post("editMessageCaption", payload)
 
     async def upload_photo(self, chat_id: int | str, image: bytes) -> dict[str, Any]:
         """Upload image bytes; the reply holds the photo's file_id."""
