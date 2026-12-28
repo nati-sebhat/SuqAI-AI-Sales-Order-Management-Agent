@@ -16,7 +16,7 @@ _EARNED = {"paid", "accepted", "out_for_delivery", "completed"}
 
 
 MENU = {
-    "keyboard": [["/edit", "/upload"], ["/orders", "/lowstock"], ["/report today", "/report week", "/report month"], ["/stock", "/services"], ["/deliveryfee", "/testbuyer"], ["/pause", "/resume"], ["/shops", "/newshop"]],
+    "keyboard": [["/edit", "/upload"], ["/orders", "/lowstock"], ["/report today", "/report week", "/report month"], ["/stock", "/services"], ["/deliveryfee", "/testbuyer"], ["/pause", "/resume"], ["/shops", "/newshop", "/closeshop"]],
     "resize_keyboard": True,
     "is_persistent": True,
 }

@@ -197,6 +197,7 @@ class DynamoDBAdapter:
             query_kwargs["ExclusiveStartKey"] = last_key
         for item in items:
             item.pop("sk", None)
+        items = [item for item in items if not item.get("closed")]
         return sorted(items, key=lambda shop: str(shop.get("shop_id") or ""))
 
     def put_shop(self, shop_data: dict[str, Any]) -> None:

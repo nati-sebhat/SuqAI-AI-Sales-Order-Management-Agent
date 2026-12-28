@@ -381,7 +381,7 @@ async def handle_seller_shop_callback(
         await answer("Invalid shop selection.", show_alert=True)
         return
     shop = db.get_shop(shop_id)
-    if not shop_is_owned_by(shop, sender_id):
+    if not shop_is_owned_by(shop, sender_id) or shop.get("closed"):
         await answer("You are not authorized to use this shop.", show_alert=True)
         return
 
@@ -438,6 +438,10 @@ async def _handle_buyer_start_deep_link(
             "Sorry, that shop link isn't active right now.",
         )
         return {"status": "ignored", "reason": "shop_not_found", "shop_id": shop_id}
+
+    if target_shop.get("closed"):
+        await telegram.send_message(sender_id, "Sorry, this shop has closed.")
+        return {"status": "ignored", "reason": "shop_closed", "shop_id": shop_id}
 
     session_updates: dict[str, Any] = {
         "active_shop_id": shop_id,
@@ -524,6 +528,77 @@ async def _start_new_shop(db, telegram, sender_id, args, kwargs):
     await SetupFlow(telegram, db_port, vec_port).ask(shop, sender_id)
 
 
+_UNFINISHED_ORDERS = {"payment_review", "paid", "accepted", "out_for_delivery"}
+
+
+def _unfinished_orders(db, shop_id):
+    return sum(str(o.get("status")) in _UNFINISHED_ORDERS for o in db.list_orders_by_shop(shop_id))
+
+
+async def _ask_close_shop(db, telegram, sender_id):
+    shop = resolve_selected_shop(db, sender_id)
+    if shop is None:
+        text = "Send /shops and choose the shop first." if list_owned_shops(db, sender_id) else "You have no open shop."
+        await telegram.send_message(sender_id, text)
+        return
+    name = shop.get("shop_name") or shop["shop_id"]
+    open_count = _unfinished_orders(db, shop["shop_id"])
+    if open_count:
+        await telegram.send_message(
+            sender_id,
+            f"{name} has {open_count} unfinished paid or in-review order(s). Finish them first (see /orders).",
+        )
+        return
+    await telegram.send_message(
+        sender_id,
+        f"Close {name}? Buyers can no longer order and its channel is freed. "
+        "Past orders are kept. You can't reopen it.",
+        reply_markup={"inline_keyboard": [[
+            {"text": "Yes, close it", "callback_data": f"cls:{shop['shop_id']}"},
+            {"text": "Keep it", "callback_data": "cls:no"},
+        ]]},
+    )
+
+
+async def _handle_close_callback(db, telegram, query):
+    sender_id = (query.get("from") or {}).get("id")
+    shop_id = str(query.get("data"))[len("cls:"):]
+    message = query.get("message") or {}
+
+    async def finish(text):
+        await telegram.answer_callback_query(str(query.get("id") or ""))
+        if message.get("message_id"):
+            await telegram.edit_message_text(message["chat"]["id"], message["message_id"], text)
+        else:
+            await telegram.send_message(sender_id, text)
+
+    if shop_id == "no":
+        return await finish("Nothing was changed.")
+    shop = db.get_shop(shop_id)
+    if not shop_is_owned_by(shop, sender_id) or shop.get("closed"):
+        return await finish("That shop is already closed or is not yours.")
+    if _unfinished_orders(db, shop_id):
+        return await finish("New paid orders arrived. Finish them first (see /orders).")
+
+    channel_id = shop.get("channel_id")
+    closed = {k: v for k, v in shop.items() if k not in ("channel_id", "channel_ref", "waitlist")}
+    db.put_shop({**closed, "closed": True, "status": "paused"})
+    if channel_id is not None:
+        # An empty pointer lets another shop link this channel.
+        db.put_shop({"shop_id": f"CHANNEL#{int(channel_id)}", "target_shop_id": ""})
+    _save_session(
+        db, sender_id, selected_seller_shop_id=None, testbuyer_mode=False,
+        active_shop_id=None, pending_product_id=None, pending_stock_product_id=None,
+        pending_stock_shop_id=None,
+    )
+    remaining = list_owned_shops(db, sender_id)
+    hint = "Send /start to register a new shop." if not remaining else (
+        "Send /shops to choose a shop." if len(remaining) > 1 else
+        f"Commands now apply to {remaining[0].get('shop_name') or remaining[0]['shop_id']}."
+    )
+    await finish(f"{shop.get('shop_name') or shop_id} is closed. {hint}")
+
+
 async def route_update(update, settings, db, telegram, *args, **kwargs):
     """Route one update, then message buyers whose awaited item is now in stock."""
     message = update.get("message") or {}
@@ -536,6 +611,13 @@ async def route_update(update, settings, db, telegram, *args, **kwargs):
             return {"status": "ok", "route": "logo"}
     name, arg = _parse_command(str(message.get("text") or "").strip())
     private = (message.get("chat") or {}).get("type") == "private"
+    query = update.get("callback_query") or {}
+    if str(query.get("data") or "").startswith("cls:"):
+        await _handle_close_callback(db, telegram, query)
+        return {"status": "handled", "route": "close_shop"}
+    if name == "/closeshop" and sender and private:
+        await _ask_close_shop(db, telegram, sender)
+        return {"status": "ok", "route": "close_shop"}
     if name == "/newshop" and sender and private:
         await _start_new_shop(db, telegram, sender, args, kwargs)
         return {"status": "ok", "route": "new_shop"}
