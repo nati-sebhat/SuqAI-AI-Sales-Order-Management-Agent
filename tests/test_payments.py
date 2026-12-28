@@ -18,6 +18,7 @@ class FakeDB:
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}
         self.payments: dict[str, dict[str, Any]] = {}
         self.pending: dict[str, dict[str, Any]] = {}
+        self.states: dict[tuple[str, str], dict[str, Any]] = {}
 
     def get_shop(self, shop_id: str) -> dict[str, Any] | None:
         row = self.shops.get(shop_id)
@@ -28,6 +29,17 @@ class FakeDB:
             if row.get("owner_telegram_id") == owner_telegram_id:
                 return dict(row)
         return None
+
+    def list_shops_by_owner(self, owner_telegram_id: int) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.shops.values()
+            if row.get("owner_telegram_id") == owner_telegram_id
+        ]
+
+    def get_conversation_state(self, shop_id: str, buyer_telegram_id: int) -> dict[str, Any] | None:
+        row = self.states.get((shop_id, str(buyer_telegram_id)))
+        return dict(row) if row else None
 
     def get_order(self, shop_id: str, order_id: str) -> dict[str, Any] | None:
         row = self.orders.get((shop_id, order_id))

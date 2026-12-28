@@ -684,7 +684,7 @@ def test_checkout_and_stock_routes_remain_available_without_handoff() -> None:
         "owner_telegram_id": OWNER_ID,
         "status": "live",
     }
-    db.get_shop_by_owner.return_value = shop
+    db.list_shops_by_owner.return_value = [shop]
     db.get_shop.return_value = shop
     stock = AsyncMock()
     result = asyncio.run(

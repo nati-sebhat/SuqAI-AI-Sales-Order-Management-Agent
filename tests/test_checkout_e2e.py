@@ -21,6 +21,10 @@ class DB(PayDB):
     def __init__(self):
         super().__init__()
         self.products, self.states = {}, {}
+        self.revision = 0
+
+    def get_order(self, s, order_id, *, consistent_read=False):
+        return super().get_order(s, order_id)
 
     def get_product(self, s, p): return self.products.get((s, p))
     def reserve_stock(self, s, p, q):
@@ -29,7 +33,58 @@ class DB(PayDB):
         r["stock_qty"] -= q; return True
     def restore_stock(self, s, p, q): self.products[(s, p)]["stock_qty"] += q
     def get_conversation_state(self, s, b): return self.states.get((s, b))
-    def put_conversation_state(self, st): self.states[(st["shop_id"], int(st["buyer_telegram_id"]))] = st
+    def put_conversation_state(self, st):
+        self.revision += 1
+        saved = dict(st)
+        saved["state_revision"] = str(self.revision)
+        self.states[(st["shop_id"], int(st["buyer_telegram_id"]))] = saved
+    def put_conversation_state_if_unchanged(self, st):
+        key = (st["shop_id"], int(st["buyer_telegram_id"]))
+        current = self.states.get(key)
+        expected = st.get("state_revision")
+        if current and current.get("state_revision") != expected: return False
+        if current is None and expected is not None: return False
+        self.put_conversation_state(st)
+        return True
+    def complete_checkout_transaction(self, s, buyer, checkout_id, expected_revision, order, *, clear_cart):
+        state = self.states.get((s, buyer))
+        if not state or state.get("state_revision") != expected_revision:
+            return "state_changed", None
+        checkout = state.get("checkout")
+        if (
+            not isinstance(checkout, dict)
+            or checkout.get("checkout_id") != checkout_id
+            or checkout.get("step") != "processing"
+            or checkout.get("confirmation_version") != 3
+        ):
+            return "state_changed", None
+        key = (s, order["order_id"])
+        if key in self.orders:
+            return "order_exists", None
+        quantities = {}
+        quoted_prices = {}
+        for line in order["items"]:
+            product_id = line["product_id"]
+            quantities[product_id] = quantities.get(product_id, 0) + line["qty"]
+            quoted_prices[product_id] = line["unit_price"]
+        for product_id, qty in quantities.items():
+            product = self.products.get((s, product_id))
+            if product and product.get("price") != quoted_prices[product_id]:
+                return "price_changed", product_id
+            if not product or not product.get("is_active", True) or product["stock_qty"] < qty:
+                return "stock_unavailable", product_id
+        for product_id, qty in quantities.items():
+            self.products[(s, product_id)]["stock_qty"] -= qty
+        from adapters.dynamodb import DynamoDBAdapter
+        saved_order = DynamoDBAdapter._prepare_item(order)
+        saved_order.setdefault("status", "awaiting_payment")
+        self.orders[key] = saved_order
+        updated_state = dict(state)
+        if clear_cart:
+            updated_state["cart"] = []
+        updated_state.pop("checkout", None)
+        self.put_conversation_state(updated_state)
+        return "committed", None
     def put_order(self, o):
         from adapters.dynamodb import DynamoDBAdapter
         o = DynamoDBAdapter._prepare_item(o)          # same Enum/datetime handling as real DynamoDB
@@ -58,7 +113,8 @@ def place_order(db, tg, buyer):
     run(start_checkout("s1", buyer, db=db, telegram=tg))
     for t in ["Abel Tesfaye", "0911234567", "Bole, Addis"]:
         run(handle_checkout_message("s1", buyer, {"text": t}, db=db, telegram=tg))
-    cb = {"id": "c", "data": "ord:confirm:s1", "from": {"id": buyer}, "message": {"chat": {"id": buyer}, "message_id": 1}}
+    data = tg.sent[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    cb = {"id": "c", "data": data, "from": {"id": buyer}, "message": {"chat": {"id": buyer}, "message_id": 1}}
     run(handle_checkout_callback(cb, db=db, telegram=tg))
     return order_id_for(db, buyer)
 

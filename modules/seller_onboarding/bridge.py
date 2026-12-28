@@ -16,6 +16,7 @@ from typing import Any
 
 from adapters.dynamodb import DynamoDBAdapter
 from adapters.s3_vectors import S3VectorAdapter
+from app.seller_shop import resolve_selected_shop, shop_is_owned_by
 from app.telegram_client import TelegramAPIError, TelegramClient
 from modules.channel_sync.sync import attach_order_button, get_shop_by_channel
 
@@ -137,6 +138,12 @@ class DynamoDBPortAdapter:
 
     async def get_shop_by_owner(self, owner_id: int) -> dict[str, Any] | None:
         return self._db.get_shop_by_owner(owner_id)
+
+    async def list_shops_by_owner(self, owner_id: int) -> list[dict[str, Any]]:
+        return self._db.list_shops_by_owner(owner_id)
+
+    async def get_shop_by_id(self, shop_id: str) -> dict[str, Any] | None:
+        return self._db.get_shop(shop_id)
 
     async def get_shop_by_channel(self, channel_id: int) -> dict[str, Any] | None:
         return get_shop_by_channel(self._db, channel_id)
@@ -308,18 +315,19 @@ async def handle_channel_sync_callback(
         await safe_answer_callback(telegram, callback_id, text="Invalid user.", show_alert=True)
         return
 
-    shop = db.get_shop_by_owner(sender_id)
-    if not isinstance(shop, dict) or not shop.get("shop_id"):
-        await safe_answer_callback(telegram, callback_id, text="Only the shop owner can approve posts.", show_alert=True)
-        return
-    shop_id = str(shop["shop_id"])
-
-    # Verify ownership before popping so a forged callback cannot consume another shop's draft.
     pending = _normalize_pending(db.get_pending_action(action_id))
     if pending is None:
         await safe_answer_callback(telegram, callback_id, text="This draft expired or was already handled.", show_alert=True)
         return
-    if str(pending.get("shop_id") or "") != shop_id or _coerce_int(pending.get("actor_telegram_id")) != sender_id:
+    shop_id = str(pending.get("shop_id") or "")
+    shop = db.get_shop(shop_id) if shop_id else None
+    selected_shop = resolve_selected_shop(db, sender_id)
+    if (
+        not shop_is_owned_by(shop, sender_id)
+        or not isinstance(selected_shop, dict)
+        or str(selected_shop.get("shop_id") or "") != shop_id
+        or _coerce_int(pending.get("actor_telegram_id")) != sender_id
+    ):
         await safe_answer_callback(telegram, callback_id, text="You cannot manage this draft.", show_alert=True)
         return
 

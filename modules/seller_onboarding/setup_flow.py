@@ -1,11 +1,117 @@
 """Seller registration state machine (ONB-1 to ONB-5). Progress is saved after every step."""
+import base64
+import binascii
 import re
 import uuid
+
+from app.seller_shop import (
+    list_owned_shops,
+    resolve_selected_shop,
+    shop_is_owned_by,
+)
 
 STEPS = ["name", "languages", "phone", "delivery", "delivery_fee", "pay_provider", "pay_holder", "pay_number", "pay_more", "channel"]
 PROVIDERS = {"telebirr": "Telebirr", "cbe": "CBE", "awash": "Awash", "boa": "Abyssinia"}
 LANGS = {"en": ["en"], "am": ["am"], "both": ["en", "am"]}
 ADMIN = ("administrator", "creator")
+_CALLBACK_STEP_CODES = {
+    "languages": "l",
+    "pay_provider": "p",
+    "pay_more": "m",
+    "channel": "c",
+}
+_CALLBACK_ACTION_CODES = {"lang": "l", "pay": "p", "more": "m", "check": "c"}
+_CALLBACK_ACTION_STEPS = {
+    "lang": "languages",
+    "pay": "pay_provider",
+    "more": "pay_more",
+    "check": "channel",
+}
+_CALLBACK_VALUES = {
+    "lang": {"en": "e", "am": "a", "both": "b"},
+    "pay": {"telebirr": "t", "cbe": "c", "awash": "a", "boa": "b"},
+    "more": {"yes": "y", "no": "n"},
+    "check": {"": "x"},
+}
+
+
+def _encode_callback_shop_id(shop_id):
+    if not isinstance(shop_id, str) or not shop_id:
+        return None
+    try:
+        return base64.urlsafe_b64encode(shop_id.encode("utf-8")).decode("ascii").rstrip("=")
+    except UnicodeEncodeError:
+        return None
+
+
+def _setup_callback(shop_id, step, action, value):
+    step_code = _CALLBACK_STEP_CODES.get(step)
+    action_code = _CALLBACK_ACTION_CODES.get(action)
+    value_code = _CALLBACK_VALUES.get(action, {}).get(value)
+    encoded_shop_id = _encode_callback_shop_id(shop_id)
+    if (
+        step_code is None
+        or action_code is None
+        or value_code is None
+        or _CALLBACK_ACTION_STEPS.get(action) != step
+        or encoded_shop_id is None
+    ):
+        raise ValueError("Invalid onboarding callback fields.")
+
+    data = f"onb:b:{encoded_shop_id}:{step_code}{action_code}{value_code}"
+    if len(data.encode("utf-8")) > 64:
+        raise ValueError("Onboarding callback data exceeds Telegram's 64-byte limit.")
+    return data
+
+
+def _parse_bound_setup_callback(data):
+    try:
+        if len(data.encode("utf-8")) > 64:
+            return None
+    except UnicodeEncodeError:
+        return None
+
+    parts = data.split(":")
+    if len(parts) != 4 or parts[:2] != ["onb", "b"]:
+        return None
+    encoded_shop_id = parts[2]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", encoded_shop_id):
+        return None
+    try:
+        padding = "=" * (-len(encoded_shop_id) % 4)
+        shop_id = base64.urlsafe_b64decode(encoded_shop_id + padding).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+    if _encode_callback_shop_id(shop_id) != encoded_shop_id:
+        return None
+
+    codes = parts[3]
+    if len(codes) != 3:
+        return None
+    step = next((name for name, code in _CALLBACK_STEP_CODES.items() if code == codes[0]), None)
+    action = next((name for name, code in _CALLBACK_ACTION_CODES.items() if code == codes[1]), None)
+    if step is None or action is None or _CALLBACK_ACTION_STEPS.get(action) != step:
+        return None
+    value = next(
+        (name for name, code in _CALLBACK_VALUES[action].items() if code == codes[2]),
+        None,
+    )
+    if value is None:
+        return None
+    return shop_id, step, action, value
+
+
+def _parse_legacy_setup_callback(data):
+    parts = data.split(":")
+    if len(parts) == 2 and parts == ["onb", "check"]:
+        action, value = "check", ""
+    elif len(parts) == 3 and parts[0] == "onb":
+        action, value = parts[1], parts[2]
+    else:
+        return None
+    if action not in _CALLBACK_ACTION_STEPS or value not in _CALLBACK_VALUES[action]:
+        return None
+    return action, value
 
 
 def buttons(*rows):
@@ -22,8 +128,39 @@ class SetupFlow:
     def __init__(self, tg, db, vectors):
         self.tg, self.db, self.vectors = tg, db, vectors
 
-    async def start(self, user_id, chat_id):
-        shop = await self.db.get_shop_by_owner(user_id)
+    async def _owned_shop(self, user_id, shop_id=None):
+        if isinstance(shop_id, str) and shop_id.strip():
+            get_shop = getattr(self.db, "get_shop_by_id", None)
+            if callable(get_shop):
+                shop = await get_shop(shop_id)
+            else:
+                shop = await self.db.get_shop_by_owner(user_id)
+                if not isinstance(shop, dict) or str(shop.get("shop_id") or "") != shop_id:
+                    return None
+            return shop if shop_is_owned_by(shop, user_id) else None
+        list_shops = getattr(self.db, "list_shops_by_owner", None)
+        if callable(list_shops):
+            shops = await list_shops(user_id)
+            if len(shops) != 1:
+                return None
+            get_shop = getattr(self.db, "get_shop_by_id", None)
+            if callable(get_shop):
+                shop = await get_shop(str(shops[0].get("shop_id") or ""))
+                return shop if shop_is_owned_by(shop, user_id) else None
+            return shops[0]
+        return await self.db.get_shop_by_owner(user_id)
+
+    async def _has_multiple_shops(self, user_id):
+        list_shops = getattr(self.db, "list_shops_by_owner", None)
+        if not callable(list_shops):
+            return False
+        return len(await list_shops(user_id)) > 1
+
+    async def start(self, user_id, chat_id, shop_id=None):
+        shop = await self._owned_shop(user_id, shop_id)
+        if shop is None and await self._has_multiple_shops(user_id):
+            await self.tg.send_message(chat_id, "Send /shops and select a shop before continuing.")
+            return
         if shop and shop["status"] != "setup":
             await self.tg.send_message(chat_id, f"Your shop '{shop['shop_name']}' is already registered.\n"
                                        f"Buyer link: {await self.link(shop)}")
@@ -36,13 +173,31 @@ class SetupFlow:
     async def ask(self, shop, chat_id):
         step, kb = shop["setup_step"], None
         if step == "languages":
-            kb = buttons([("English", "onb:lang:en"), ("አማርኛ", "onb:lang:am"), ("Both", "onb:lang:both")])
+            kb = buttons(
+                [
+                    ("English", _setup_callback(shop["shop_id"], step, "lang", "en")),
+                    ("አማርኛ", _setup_callback(shop["shop_id"], step, "lang", "am")),
+                    ("Both", _setup_callback(shop["shop_id"], step, "lang", "both")),
+                ]
+            )
         if step == "pay_provider":
-            kb = buttons(*[[(v, f"onb:pay:{k}")] for k, v in PROVIDERS.items()])
+            kb = buttons(
+                *[
+                    [(label, _setup_callback(shop["shop_id"], step, "pay", provider))]
+                    for provider, label in PROVIDERS.items()
+                ]
+            )
         if step == "pay_more":
-            kb = buttons([("Add another account", "onb:more:yes"), ("Continue", "onb:more:no")])
+            kb = buttons(
+                [
+                    ("Add another account", _setup_callback(shop["shop_id"], step, "more", "yes")),
+                    ("Continue", _setup_callback(shop["shop_id"], step, "more", "no")),
+                ]
+            )
         if step == "channel":
-            kb = buttons([("Check channel again", "onb:check")])
+            kb = buttons(
+                [("Check channel again", _setup_callback(shop["shop_id"], step, "check", ""))]
+            )
         text = {
             "name": "What is your shop's name?",
             "languages": "Which languages should the bot use with buyers? (Currency is ETB.)",
@@ -63,20 +218,57 @@ class SetupFlow:
         await self.db.save_shop(shop)
         await self.ask(shop, chat_id)
 
-    async def on_callback(self, user_id, chat_id, data):
-        shop = await self.db.get_shop_by_owner(user_id)
-        parts = data.split(":")
-        action, value = parts[1], parts[2] if len(parts) > 2 else ""
-        if action == "register":
+    async def on_callback(self, user_id, chat_id, data, shop_id=None):
+        if data == "onb:register":
+            shop = await self._owned_shop(user_id, shop_id)
+            if shop is None and await self._has_multiple_shops(user_id):
+                await self.tg.send_message(chat_id, "Send /shops and select a shop before continuing.")
+                return
             if shop:
-                return await self.start(user_id, chat_id)
+                return await self.start(user_id, chat_id, shop_id)
             shop = {"shop_id": uuid.uuid4().hex[:8], "owner_telegram_id": user_id, "status": "setup",
                     "setup_step": "name", "currency": "ETB", "payment_accounts": [], "daily_msg_count": 0}
             await self.db.save_shop(shop)
             return await self.ask(shop, chat_id)
-        if not shop or shop["status"] != "setup":
-            return  # old button
-        step = shop["setup_step"]
+
+        if data.startswith("onb:b:"):
+            bound = _parse_bound_setup_callback(data)
+            if bound is None:
+                await self.tg.send_message(chat_id, "This setup button is no longer valid. Use /start to continue.")
+                return
+            bound_shop_id, step, action, value = bound
+            if shop_id is not None and str(shop_id) != bound_shop_id:
+                await self.tg.send_message(chat_id, "This setup button is no longer valid. Select the shop and try again.")
+                return
+            target_shop_id = shop_id or bound_shop_id
+            shop = await self._owned_shop(user_id, target_shop_id)
+            if (
+                not shop
+                or str(shop.get("shop_id") or "") != bound_shop_id
+                or shop.get("status") != "setup"
+                or shop.get("setup_step") != step
+            ):
+                await self.tg.send_message(chat_id, "This setup button is no longer valid. Use /start to continue.")
+                return
+        else:
+            legacy = _parse_legacy_setup_callback(data)
+            if legacy is None:
+                await self.tg.send_message(chat_id, "This setup button is no longer valid. Use /start to continue.")
+                return
+            action, value = legacy
+            if await self._has_multiple_shops(user_id):
+                await self.tg.send_message(chat_id, "Send /shops and select a shop before continuing.")
+                return
+            shop = await self._owned_shop(user_id, shop_id)
+            step = _CALLBACK_ACTION_STEPS[action]
+            if (
+                not shop
+                or shop.get("status") != "setup"
+                or shop.get("setup_step") != step
+            ):
+                await self.tg.send_message(chat_id, "This setup button is no longer valid. Use /start to continue.")
+                return
+
         if action == "lang" and step == "languages" and value in LANGS:
             shop["languages"] = LANGS[value]
             await self._advance(shop, chat_id)
@@ -144,7 +336,14 @@ class SetupFlow:
         if chat.get("type") != "channel" or bot.get("status") not in ADMIN or seller.get("status") not in ADMIN:
             return await self.tg.send_message(
                 chat_id, "I could not verify that channel. Make sure it is your channel and I am an administrator.",
-                buttons([("Check channel again", "onb:check")]))
+                buttons(
+                    [
+                        (
+                            "Check channel again",
+                            _setup_callback(shop["shop_id"], "channel", "check", ""),
+                        )
+                    ]
+                ))
         other = await self.db.get_shop_by_channel(chat["id"])
         if other and other["shop_id"] != shop["shop_id"]:
             return await self.tg.send_message(chat_id, "That channel is already linked to another shop.")
@@ -171,6 +370,7 @@ async def handle_onboarding_message(
     settings=None,
     vector_store=None,
     embed_fn=None,
+    selected_shop_id: str | None = None,
 ) -> None:
     """Router entrypoint for seller onboarding /start and setup-step messages."""
     from .bridge import build_ports
@@ -182,10 +382,10 @@ async def handle_onboarding_message(
     first_word = raw_text.split(None, 1)[0].split("@", 1)[0].lower() if raw_text else ""
 
     if first_word == "/start":
-        await flow.start(user_id, chat_id)
+        await flow.start(user_id, chat_id, selected_shop_id)
         return
 
-    shop = await db_port.get_shop_by_owner(user_id)
+    shop = await flow._owned_shop(user_id, selected_shop_id)
     if shop and shop.get("status") == "setup":
         await flow.on_message(shop, chat_id, message)
         return
@@ -217,4 +417,14 @@ async def handle_onboarding_callback(
 
     db_port, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
     flow = SetupFlow(telegram, db_port, vec_port)
-    await flow.on_callback(user_id, chat_id, data)
+    owned_shops = list_owned_shops(db, user_id)
+    selected_shop = resolve_selected_shop(db, user_id, owned_shops=owned_shops)
+    if len(owned_shops) > 1 and selected_shop is None:
+        await telegram.send_message(chat_id, "Send /shops and select the shop before continuing setup.")
+        return
+    selected_shop_id = (
+        str(selected_shop["shop_id"])
+        if isinstance(selected_shop, dict)
+        else None
+    )
+    await flow.on_callback(user_id, chat_id, data, selected_shop_id)

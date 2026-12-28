@@ -22,6 +22,7 @@ import inspect
 import logging
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -30,6 +31,7 @@ from typing import Any
 from adapters.dynamodb import DynamoDBAdapter
 from app.callbacks import dispatch_callback
 from app.config import Settings
+from app.seller_shop import list_owned_shops, resolve_selected_shop, shop_is_owned_by
 from app.telegram_client import TelegramClient
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,7 @@ _SESSION_SHOP_ID = "SYS#SESSION"
 _QUOTA_SHOP_PREFIX = "QUOTA#"
 _SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 _SESSION_SAVE_ATTEMPTS = 3
+_SHOP_SELECTION_TOKEN_LENGTH = 12
 _QUOTA_TTL_SECONDS = 2 * 24 * 3600  # 48 hours
 
 _START_PARAM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -213,6 +216,7 @@ def _select_handler_kwargs(
     bedrock: Any | None = None,
     vector_store: Any | None = None,
     embed_fn: Any | None = None,
+    selected_shop_id: str | None = None,
 ) -> dict[str, Any]:
     params = inspect.signature(handler).parameters
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -228,6 +232,7 @@ def _select_handler_kwargs(
         "bedrock": bedrock,
         "vector_store": vector_store,
         "embed_fn": embed_fn,
+        "selected_shop_id": selected_shop_id,
     }
     return {
         k: v
@@ -259,6 +264,7 @@ async def _invoke_route_handler(
     bedrock: Any | None = None,
     vector_store: Any | None = None,
     embed_fn: Any | None = None,
+    selected_shop_id: str | None = None,
     handlers: Mapping[str, RouteHandler] | None = None,
     notify_chat_id: int | None = None,
     unimplemented_text: str | None = None,
@@ -274,6 +280,7 @@ async def _invoke_route_handler(
             bedrock=bedrock,
             vector_store=vector_store,
             embed_fn=embed_fn,
+            selected_shop_id=selected_shop_id,
         )
         await handler(*args, **kwargs)
     except NotImplementedError:
@@ -289,6 +296,114 @@ async def _invoke_route_handler(
             await telegram.send_message(notify_chat_id, unimplemented_text)
         return {"status": "unimplemented", "route": route_key}
     return {"status": "ok", "route": route_key}
+
+
+async def _prompt_seller_shop_selection(
+    db: DynamoDBAdapter,
+    telegram: TelegramClient,
+    owner_telegram_id: int,
+    shops: list[dict[str, Any]],
+) -> None:
+    token = uuid.uuid4().hex[:_SHOP_SELECTION_TOKEN_LENGTH]
+    shop_ids = [str(shop["shop_id"]) for shop in shops]
+    _save_session(
+        db,
+        owner_telegram_id,
+        seller_shop_selection_token=token,
+        seller_shop_choices=shop_ids,
+    )
+    rows = []
+    for index, shop in enumerate(shops):
+        shop_id = str(shop["shop_id"])
+        name = " ".join(str(shop.get("shop_name") or shop_id).split())
+        if len(name) > 48:
+            name = name[:47] + "…"
+        rows.append(
+            [{"text": name, "callback_data": f"sls:{token}:{index}"}]
+        )
+    await telegram.send_message(
+        owner_telegram_id,
+        "You manage multiple shops. Choose which shop to use:",
+        reply_markup={"inline_keyboard": rows},
+    )
+
+
+async def handle_seller_shop_callback(
+    callback_query: dict[str, Any],
+    *,
+    db: DynamoDBAdapter,
+    telegram: TelegramClient,
+) -> None:
+    """Persist an authorized seller's shop choice from the current selection menu."""
+    callback_id = str(callback_query.get("id") or "")
+    data = callback_query.get("data")
+    sender_id = (callback_query.get("from") or {}).get("id")
+
+    async def answer(text: str, *, show_alert: bool = False) -> None:
+        if callback_id:
+            await telegram.answer_callback_query(
+                callback_id,
+                text=text,
+                show_alert=show_alert,
+            )
+
+    if (
+        not isinstance(data, str)
+        or not isinstance(sender_id, int)
+        or isinstance(sender_id, bool)
+        or sender_id <= 0
+    ):
+        await answer("Invalid shop selection.", show_alert=True)
+        return
+    parts = data.split(":")
+    if (
+        len(parts) != 3
+        or parts[0] != "sls"
+        or len(parts[1]) != _SHOP_SELECTION_TOKEN_LENGTH
+        or not parts[1].isalnum()
+        or not parts[2].isdigit()
+    ):
+        await answer("Invalid shop selection.", show_alert=True)
+        return
+
+    session = _load_session(db, sender_id)
+    if session.get("seller_shop_selection_token") != parts[1]:
+        await answer("This shop menu has expired. Send /shops to choose again.", show_alert=True)
+        return
+    choices = session.get("seller_shop_choices")
+    index = int(parts[2])
+    if not isinstance(choices, list) or index >= len(choices):
+        await answer("Invalid shop selection.", show_alert=True)
+        return
+    shop_id = choices[index]
+    if not isinstance(shop_id, str) or not shop_id.strip():
+        await answer("Invalid shop selection.", show_alert=True)
+        return
+    shop = db.get_shop(shop_id)
+    if not shop_is_owned_by(shop, sender_id):
+        await answer("You are not authorized to use this shop.", show_alert=True)
+        return
+
+    _save_session(
+        db,
+        sender_id,
+        selected_seller_shop_id=shop_id,
+        seller_shop_selection_token=None,
+        seller_shop_choices=[],
+        testbuyer_mode=False,
+        active_shop_id=None,
+        pending_product_id=None,
+        pending_stock_product_id=None,
+        pending_stock_shop_id=None,
+        pending_stock_expires_at=None,
+        pending_stock_revision=None,
+        pending_stock_qty=None,
+    )
+    await answer(f"Selected {shop.get('shop_name') or shop_id}.")
+    await telegram.send_message(
+        sender_id,
+        f"Seller commands will now use {shop.get('shop_name') or shop_id}. Send /shops to switch shops.",
+    )
 
 
 def _format_price(value: Any) -> str:
@@ -480,12 +595,43 @@ async def route_update(
             unimplemented_text="Human handoff relay is not available yet.",
         )
 
-    seller_shop = db.get_shop_by_owner(sender_id)
-    is_seller = isinstance(seller_shop, dict) and bool(seller_shop.get("shop_id"))
-    seller_shop_id = str(seller_shop["shop_id"]) if is_seller else ""
+    owned_shops = list_owned_shops(db, sender_id)
+    is_seller = bool(owned_shops)
+    seller_shop_id = ""
     testbuyer_mode = bool(session.get("testbuyer_mode", False))
+    seller_shop = resolve_selected_shop(
+        db,
+        sender_id,
+        session=session,
+        owned_shops=owned_shops,
+    ) if is_seller else None
+    if is_seller:
+        if command == "/shops" and len(owned_shops) == 1:
+            only_shop = resolve_selected_shop(
+                db,
+                sender_id,
+                owned_shops=owned_shops,
+            )
+            if only_shop is not None:
+                await telegram.send_message(
+                    sender_id,
+                    f"You have one shop: {only_shop.get('shop_name') or only_shop['shop_id']}.",
+                )
+                return {"status": "ok", "route": "seller_shop_selection"}
+        if len(owned_shops) > 1 and (command == "/shops" or seller_shop is None):
+            await _prompt_seller_shop_selection(db, telegram, sender_id, owned_shops)
+            return {"status": "ok", "route": "seller_shop_selection"}
+        if seller_shop is None:
+            logger.warning("Seller shop context could not be verified for owner=%s", sender_id)
+            await telegram.send_message(
+                sender_id,
+                "Your selected shop could not be verified. Send /shops to choose an owned shop.",
+            )
+            return {"status": "ignored", "reason": "invalid_seller_shop"}
+        seller_shop_id = str(seller_shop["shop_id"])
+
     active_shop_id = session.get("active_shop_id")
-    conv_state = None
+    conv_state: dict[str, Any] | None = None
     if (
         (not is_seller or testbuyer_mode)
         and isinstance(active_shop_id, str)
@@ -509,7 +655,6 @@ async def route_update(
                 notify_chat_id=sender_id,
                 unimplemented_text="Your message couldn't be relayed right now.",
             )
-
 
     # a) Seller /testbuyer toggle
     if command == "/testbuyer":
@@ -574,6 +719,7 @@ async def route_update(
                 bedrock=bedrock,
                 vector_store=vector_store,
                 embed_fn=embed_fn,
+                selected_shop_id=seller_shop_id,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
@@ -589,6 +735,7 @@ async def route_update(
                 bedrock=bedrock,
                 vector_store=vector_store,
                 embed_fn=embed_fn,
+                selected_shop_id=seller_shop_id,
                 handlers=handlers,
                 notify_chat_id=sender_id,
                 unimplemented_text="Seller onboarding wizard is not available yet.",
@@ -671,22 +818,6 @@ async def route_update(
                 telegram=telegram,
             ):
                 return {"status": "ok", "route": "batch_edit"}
-        if session.get("mode") == "handoff":
-            return await _invoke_route_handler(
-                "handoff_relay",
-                seller_shop_id,
-                sender_id,
-                message,
-                db=db,
-                telegram=telegram,
-                settings=settings,
-                bedrock=bedrock,
-                vector_store=vector_store,
-                embed_fn=embed_fn,
-                handlers=handlers,
-                notify_chat_id=sender_id,
-                unimplemented_text="Human handoff relay is not available yet.",
-            )
         return await _invoke_route_handler(
             "seller_agent",
             seller_shop_id,
@@ -720,7 +851,6 @@ async def route_update(
             unimplemented_text="Welcome to SuqAI! Open a shop link to browse products, or check back soon to register your shop.",
         )
 
-    active_shop_id = session.get("active_shop_id")
     if not isinstance(active_shop_id, str) or not active_shop_id.strip():
         return await _invoke_route_handler(
             "onboarding",

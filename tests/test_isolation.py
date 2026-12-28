@@ -33,6 +33,13 @@ class FakeDB:
                 return dict(row)
         return None
 
+    def list_shops_by_owner(self, owner_telegram_id: int) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.shops.values()
+            if row.get("owner_telegram_id") == owner_telegram_id
+        ]
+
     def get_product(self, shop_id: str, product_id: str) -> dict[str, Any] | None:
         row = self.products.get((shop_id, product_id))
         return dict(row) if row else None
@@ -68,7 +75,6 @@ class FakeDB:
             return False
         self.put_conversation_state(state_data)
         return True
-
 
     def get_order(self, shop_id: str, order_id: str) -> dict[str, Any] | None:
         row = self.orders.get((shop_id, order_id))

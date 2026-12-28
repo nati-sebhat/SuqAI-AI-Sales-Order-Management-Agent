@@ -24,6 +24,7 @@ class ThreadSafeFakeDB:
         self.products: dict[tuple[str, str], dict[str, Any]] = {}
         self.states: dict[tuple[str, int], dict[str, Any]] = {}
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}
+        self._revision = 0
 
     def get_shop(self, shop_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -71,7 +72,91 @@ class ThreadSafeFakeDB:
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
         with self._lock:
-            self.states[(state_data["shop_id"], int(state_data["buyer_telegram_id"]))] = dict(state_data)
+            self._revision += 1
+            saved = dict(state_data)
+            saved["state_revision"] = str(self._revision)
+            self.states[(state_data["shop_id"], int(state_data["buyer_telegram_id"]))] = saved
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        with self._lock:
+            key = (state_data["shop_id"], int(state_data["buyer_telegram_id"]))
+            current = self.states.get(key)
+            expected = state_data.get("state_revision")
+            if current and current.get("state_revision") != expected:
+                return False
+            if current is None and expected is not None:
+                return False
+            self._revision += 1
+            saved = dict(state_data)
+            saved["state_revision"] = str(self._revision)
+            self.states[key] = saved
+            return True
+
+    def get_order(
+        self,
+        shop_id: str,
+        order_id: str,
+        *,
+        consistent_read: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.orders.get((shop_id, order_id))
+            return dict(row) if row else None
+
+    def complete_checkout_transaction(
+        self,
+        shop_id: str,
+        buyer_telegram_id: int,
+        checkout_id: str,
+        expected_revision: str,
+        order_data: dict[str, Any],
+        *,
+        clear_cart: bool,
+    ) -> tuple[str, str | None]:
+        if self._barrier is not None:
+            try:
+                self._barrier.wait(timeout=2.0)
+            except threading.BrokenBarrierError:
+                pass
+        with self._lock:
+            state_key = (shop_id, buyer_telegram_id)
+            state = self.states.get(state_key)
+            if not state or state.get("state_revision") != expected_revision:
+                return "state_changed", None
+            checkout = state.get("checkout")
+            if (
+                not isinstance(checkout, dict)
+                or checkout.get("checkout_id") != checkout_id
+                or checkout.get("step") != "processing"
+                or checkout.get("confirmation_version") != 3
+            ):
+                return "state_changed", None
+            order_key = (shop_id, order_data["order_id"])
+            if order_key in self.orders:
+                return "order_exists", None
+            quantities: dict[str, int] = {}
+            quoted_prices: dict[str, Decimal] = {}
+            for line in order_data["items"]:
+                product_id = line["product_id"]
+                quantities[product_id] = quantities.get(product_id, 0) + line["qty"]
+                quoted_prices[product_id] = line["unit_price"]
+            for product_id, qty in quantities.items():
+                product = self.products.get((shop_id, product_id))
+                if product and product.get("price") != quoted_prices[product_id]:
+                    return "price_changed", product_id
+                if not product or not product.get("is_active", True) or product["stock_qty"] < qty:
+                    return "stock_unavailable", product_id
+            for product_id, qty in quantities.items():
+                self.products[(shop_id, product_id)]["stock_qty"] -= qty
+            self.orders[order_key] = dict(order_data)
+            updated_state = dict(state)
+            if clear_cart:
+                updated_state["cart"] = []
+            updated_state.pop("checkout", None)
+            self._revision += 1
+            updated_state["state_revision"] = str(self._revision)
+            self.states[state_key] = updated_state
+            return "committed", None
 
     def put_order(self, order_data: dict[str, Any]) -> None:
         with self._lock:
