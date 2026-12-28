@@ -31,6 +31,9 @@ class FakeDB:
     def get_shop(self, shop_id):
         return {"owner_telegram_id": SELLER} if shop_id == "s1" else None
 
+    def get_conversation_state(self, shop_id, buyer_id):
+        return None
+
     def get_order(self, shop_id, order_id):
         return dict(self.order) if (shop_id, order_id) == ("s1", "o1") else None
 

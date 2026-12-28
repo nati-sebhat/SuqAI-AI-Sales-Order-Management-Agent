@@ -16,9 +16,14 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from adapters.dynamodb import DynamoDBAdapter
+from adapters.dynamodb import (
+    DynamoDBAdapter,
+    ProductStockConflictError,
+    ProductUpdateConflictError,
+)
 from adapters.s3_vectors import S3VectorAdapter
 from app.config import Settings
+from app.seller_shop import resolve_selected_shop, shop_is_owned_by
 from app.models import PendingAction
 from app.telegram_client import TelegramAPIError, TelegramClient
 from modules.seller_onboarding.bridge import build_ports
@@ -265,14 +270,25 @@ def _execute_tool(
         product = db.get_product(shop_id, product_id)
         if not isinstance(product, dict):
             return {"error": f"Product {product_id} not found."}, confirmations
+        old_qty = _coerce_int(product.get("stock_qty"))
+        raw_revision = product.get("stock_revision")
+        expected_revision = None if raw_revision is None else _coerce_int(raw_revision)
+        if old_qty is None or old_qty < 0 or (
+            raw_revision is not None and (expected_revision is None or expected_revision < 0)
+        ):
+            return {"error": "Product stock data is invalid; reload the product and retry."}, confirmations
         action_id, kb = _stage_action(
             db,
             shop_id=shop_id,
             seller_telegram_id=seller_telegram_id,
             action_type="update_stock",
-            payload={"product_id": product_id, "new_stock_qty": new_qty},
+            payload={
+                "product_id": product_id,
+                "new_stock_qty": new_qty,
+                "expected_stock_revision": expected_revision,
+                "expected_stock_qty": old_qty,
+            },
         )
-        old_qty = _coerce_int(product.get("stock_qty")) or 0
         summary = f"Confirm stock change for {product.get('name') or product_id}:\n{old_qty} -> {new_qty}"
         confirmations.append((summary, kb))
         return {"staged": True, "action_id": action_id}, confirmations
@@ -504,18 +520,20 @@ async def handle_seller_ops_callback(
         await _safe_answer(telegram, callback_id, text="Invalid user.", show_alert=True)
         return
 
-    shop = db.get_shop_by_owner(sender_id)
-    if not isinstance(shop, dict) or not shop.get("shop_id"):
-        await _safe_answer(telegram, callback_id, text="Only the shop owner can confirm edits.", show_alert=True)
-        return
-    shop_id = str(shop["shop_id"])
-
-    # Verify owner before popping so forged callbacks cannot consume another shop's pending edit.
+    # Resolve the action's original shop, then verify both ownership and current selection.
     pending = db.get_pending_action(action_id)
     if not isinstance(pending, dict):
         await _safe_answer(telegram, callback_id, text="This confirmation expired or was already handled.", show_alert=True)
         return
-    if str(pending.get("shop_id") or "") != shop_id or _coerce_int(pending.get("actor_telegram_id")) != sender_id:
+    shop_id = str(pending.get("shop_id") or "")
+    shop = db.get_shop(shop_id) if shop_id else None
+    selected_shop = resolve_selected_shop(db, sender_id)
+    if (
+        not shop_is_owned_by(shop, sender_id)
+        or not isinstance(selected_shop, dict)
+        or str(selected_shop.get("shop_id") or "") != shop_id
+        or _coerce_int(pending.get("actor_telegram_id")) != sender_id
+    ):
         await _safe_answer(telegram, callback_id, text="You cannot confirm this action.", show_alert=True)
         return
 
@@ -536,10 +554,36 @@ async def handle_seller_ops_callback(
     if action_type == "update_stock":
         product_id = str(payload.get("product_id") or "").strip()
         new_qty = _coerce_int(payload.get("new_stock_qty"))
-        if not product_id or new_qty is None or new_qty < 0:
+        expected_qty = _coerce_int(payload.get("expected_stock_qty"))
+        raw_revision = payload.get("expected_stock_revision")
+        expected_revision = None if raw_revision is None else _coerce_int(raw_revision)
+        if (
+            not product_id
+            or new_qty is None
+            or new_qty < 0
+            or expected_qty is None
+            or expected_qty < 0
+            or ("expected_stock_revision" not in payload)
+            or (raw_revision is not None and (expected_revision is None or expected_revision < 0))
+        ):
             await _safe_answer(telegram, callback_id, text="Invalid stock payload.", show_alert=True)
             return
-        updated = db.set_stock_qty(shop_id, product_id, new_qty)
+        try:
+            updated = db.set_stock_qty(
+                shop_id,
+                product_id,
+                new_qty,
+                expected_stock_revision=expected_revision,
+                expected_stock_qty=expected_qty,
+            )
+        except ProductStockConflictError:
+            await _safe_answer(
+                telegram,
+                callback_id,
+                text="Stock changed since this was staged. Please stage the update again.",
+                show_alert=True,
+            )
+            return
         label = str((updated or {}).get("name") or product_id)
         await _safe_answer(telegram, callback_id, text=f"Stock set to {new_qty}.")
         if chat_id is not None:
@@ -553,17 +597,27 @@ async def handle_seller_ops_callback(
         if not isinstance(existing, dict):
             await _safe_answer(telegram, callback_id, text="Product no longer exists.", show_alert=True)
             return
-        updated_prod = dict(existing)
+        updates: dict[str, Any] = {}
         for key, val in changes.items():
             if key == "price":
                 dec = _parse_decimal_price(val)
                 if dec is not None:
-                    updated_prod["price"] = dec
+                    updates["price"] = dec
             elif key in {"name", "description", "unit", "is_active"}:
-                updated_prod[key] = val
-        updated_prod["shop_id"] = shop_id
-        updated_prod["updated_at"] = _utc_now_iso()
-        db.put_product(updated_prod)
+                updates[key] = val
+        if not updates:
+            await _safe_answer(telegram, callback_id, text="No valid product fields to update.", show_alert=True)
+            return
+        try:
+            updated_prod = db.update_product_fields(shop_id, product_id, updates)
+        except ProductUpdateConflictError:
+            await _safe_answer(
+                telegram,
+                callback_id,
+                text="Product changed or was removed. Reload it and retry.",
+                show_alert=True,
+            )
+            return
 
         _, vec_port = build_ports(db, vector_store=vector_store, embed_fn=embed_fn)
         prod_name = str(updated_prod.get("name") or product_id)

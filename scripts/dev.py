@@ -1,5 +1,5 @@
 """One command for local work: fake AWS, tables, bot and web editor. Data is saved to local_data/."""
-import os, pickle, subprocess, sys, time
+import os, pickle, secrets, socket, subprocess, sys, time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -50,20 +50,35 @@ def restore(bucket):
     print("Restored your saved data.")
 
 
+def lan_ip():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("10.255.255.255", 1))  # sends nothing, only picks the Wi-Fi address
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
 def main():
+    if not os.getenv("WEB_URL"):
+        os.environ["WEB_URL"] = f"http://{lan_ip()}:8000"
+    # The web server is visible on the Wi-Fi, so /webhook must not accept forged updates.
+    if not os.getenv("TELEGRAM_WEBHOOK_SECRET"):
+        os.environ["TELEGRAM_WEBHOOK_SECRET"] = secrets.token_hex(24)
+    print("Product editor:", os.environ["WEB_URL"])
     endpoint = os.getenv("AWS_ENDPOINT_URL", "")
     local = "127.0.0.1" in endpoint or "localhost" in endpoint
     bucket = os.getenv("S3_BUCKET_NAME", "")
     if local:
         from moto.server import ThreadedMotoServer
 
-        server = ThreadedMotoServer(port=int(endpoint.rstrip("/").rsplit(":", 1)[1]), verbose=False)
+        server = ThreadedMotoServer(ip_address="127.0.0.1", port=int(endpoint.rstrip("/").rsplit(":", 1)[1]), verbose=False)
         __import__("logging").getLogger("werkzeug").setLevel(40)
         server.start()
         subprocess.run([sys.executable, "scripts/create_tables.py"], cwd=ROOT, check=True)
         restore(bucket)
     procs = [subprocess.Popen([sys.executable, "-m", *args], cwd=ROOT) for args in
-             (["app.main"], ["uvicorn", "app.main:app", "--port", "8000", "--log-level", "warning"])]
+             (["app.main"], ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--log-level", "warning"])]
     print("Running. Press Ctrl+C once to stop everything.")
     try:
         while all(p.poll() is None for p in procs):

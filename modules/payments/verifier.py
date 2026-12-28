@@ -21,6 +21,7 @@ import httpx
 from adapters.dynamodb import DynamoDBAdapter
 from app.config import Settings, get_settings
 from app.models import Order, OrderStatus, PendingAction, ReceiptExtraction
+from app.seller_shop import resolve_selected_shop, shop_is_owned_by
 from app.telegram_client import TelegramAPIError, TelegramClient
 from modules.orders.fulfillment import send_seller_order_card
 
@@ -128,7 +129,8 @@ def _receiver_matches_shop(
             and acct_digits.endswith(target_digits)
             and "*" in receiver_account
         )
-        if digits_match and (not provider_norm or not acct_provider or acct_provider == provider_norm):
+        exact = acct_digits == target_digits
+        if digits_match and (exact or not provider_norm or not acct_provider or acct_provider == provider_norm):
             return True
     return False
 
@@ -214,6 +216,8 @@ def _format_seller_review_card(
     if extraction.amount is not None:
         status_tag = "MATCH" if amount_match else "MISMATCH"
         lines.append(f"Receipt Amount: {_format_etb(extraction.amount)} {currency} ({status_tag})")
+        if extraction.service_fee:
+            lines.append(f"Service Fee: {_format_etb(abs(extraction.service_fee))} {currency}")
     else:
         lines.append("Receipt Amount: Not extracted (verify manually)")
     if extraction.receiver_account:
@@ -381,6 +385,11 @@ async def verify_and_route_payment(
     # 3. Deterministic checks
     expected_total = _to_decimal(order.total_amount)
     extracted_amount = _to_decimal(extraction.amount)
+    fee = abs(_to_decimal(extraction.service_fee) or Decimal("0"))
+    if extracted_amount is not None:
+        extracted_amount = abs(extracted_amount)
+        if provider_norm == "TELEBIRR":
+            extracted_amount -= fee
     amount_match: bool | None = (
         extracted_amount == expected_total
         if extracted_amount is not None and expected_total is not None
@@ -506,21 +515,22 @@ async def handle_payment_callback(
         await _safe_answer(telegram, callback_id, text="Invalid user.", show_alert=True)
         return
 
-    shop = db.get_shop_by_owner(sender_id)
-    if not isinstance(shop, dict) or not shop.get("shop_id"):
-        await _safe_answer(telegram, callback_id, text="Only the shop owner can review payments.", show_alert=True)
-        return
-    shop_id = str(shop["shop_id"])
-
-    # Ownership check before atomic pop prevents forged callbacks from consuming another shop's review.
     pending = db.get_pending_action(action_id)
     if not isinstance(pending, dict):
         await _safe_answer(telegram, callback_id, text="This payment review expired or was already handled.", show_alert=True)
         return
-    if str(pending.get("shop_id") or "") != shop_id:
+    shop_id = str(pending.get("shop_id") or "")
+    shop = db.get_shop(shop_id) if shop_id else None
+    selected_shop = resolve_selected_shop(db, sender_id)
+    if (
+        not shop_is_owned_by(shop, sender_id)
+        or not isinstance(selected_shop, dict)
+        or str(selected_shop.get("shop_id") or "") != shop_id
+    ):
         await _safe_answer(telegram, callback_id, text="You cannot review this payment.", show_alert=True)
         return
 
+    # Ownership check before atomic pop prevents forged callbacks from consuming another shop's review.
     claimed = db.pop_pending_action(action_id)
     if not isinstance(claimed, dict) or str(claimed.get("shop_id") or "") != shop_id:
         await _safe_answer(telegram, callback_id, text="This payment was already handled.", show_alert=True)
