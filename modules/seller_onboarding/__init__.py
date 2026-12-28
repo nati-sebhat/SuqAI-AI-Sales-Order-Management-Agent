@@ -1,5 +1,4 @@
-"""Seller mobile onboarding and batch catalog importer module.
+"""Seller onboarding and catalog import (owner: Alemaw). Prefixes: onb:, ing:"""
+from .handlers import SellerOnboarding
 
-
-Callback prefixes: onb:, ing:
-"""
+__all__ = ["SellerOnboarding"]
