@@ -5,13 +5,14 @@ import time
 from decimal import Decimal
 from typing import Any
 
+from adapters.dynamodb import ProductStockConflictError
 from app.config import Settings
 from app.models import PaymentAccount
 from app.router import route_update
 from modules.channel_sync.sync import get_shop_by_channel
 from modules.seller_onboarding.batch_importer import handle_import_callback
 from modules.seller_onboarding.bridge import build_ports, handle_import_text_edit
-from modules.seller_onboarding.setup_flow import SetupFlow
+from modules.seller_onboarding.setup_flow import SetupFlow, handle_onboarding_callback
 
 
 class FakeDB:
@@ -21,6 +22,7 @@ class FakeDB:
         self.states: dict[tuple[str, int], dict[str, Any]] = {}
         self.pending: dict[str, dict[str, Any]] = {}
         self.seen_updates: set[int] = set()
+        self.state_revision = 0
 
     def mark_update_processed(self, update_id: int | str, ttl_seconds: int = 86400) -> bool:
         uid = int(update_id)
@@ -39,6 +41,16 @@ class FakeDB:
                 return dict(row)
         return None
 
+    def list_shops_by_owner(self, owner_telegram_id: int) -> list[dict[str, Any]]:
+        return sorted(
+            (
+                dict(row)
+                for row in self.shops.values()
+                if row.get("owner_telegram_id") == owner_telegram_id
+            ),
+            key=lambda row: row["shop_id"],
+        )
+
     def put_shop(self, shop_data: dict[str, Any]) -> None:
         self.shops[str(shop_data["shop_id"])] = dict(shop_data)
 
@@ -47,19 +59,59 @@ class FakeDB:
         return dict(row) if row else None
 
     def put_product(self, product_data: dict[str, Any]) -> None:
-        self.products[(str(product_data["shop_id"]), str(product_data["product_id"]))] = dict(product_data)
+        item = dict(product_data)
+        item.setdefault("stock_revision", 0)
+        self.products[(str(item["shop_id"]), str(item["product_id"]))] = item
 
     def restore_stock(self, shop_id: str, product_id: str, qty: int) -> None:
         row = dict(self.products[(shop_id, product_id)])
         row["stock_qty"] = int(row["stock_qty"]) + qty
+        row["stock_revision"] = int(row.get("stock_revision", 0)) + 1
         self.products[(shop_id, product_id)] = row
+
+    def set_stock_qty(
+        self,
+        shop_id: str,
+        product_id: str,
+        qty: int,
+        *,
+        expected_stock_revision: int | None,
+        expected_stock_qty: int,
+    ) -> dict[str, Any]:
+        key = (shop_id, product_id)
+        row = self.products[key]
+        if (
+            row.get("stock_revision") != expected_stock_revision
+            or row.get("stock_qty") != expected_stock_qty
+        ):
+            raise ProductStockConflictError("stock changed")
+        updated = dict(row)
+        updated["stock_qty"] = qty
+        updated["stock_revision"] = int(updated.get("stock_revision", 0)) + 1
+        self.products[key] = updated
+        return dict(updated)
 
     def get_conversation_state(self, shop_id: str, buyer_telegram_id: int) -> dict[str, Any] | None:
         row = self.states.get((shop_id, buyer_telegram_id))
         return dict(row) if row else None
 
     def put_conversation_state(self, state_data: dict[str, Any]) -> None:
-        self.states[(state_data["shop_id"], state_data["buyer_telegram_id"])] = dict(state_data)
+        saved = dict(state_data)
+        self.state_revision += 1
+        saved["state_revision"] = str(self.state_revision)
+        self.states[(saved["shop_id"], saved["buyer_telegram_id"])] = saved
+
+    def put_conversation_state_if_unchanged(self, state_data: dict[str, Any]) -> bool:
+        key = (state_data["shop_id"], state_data["buyer_telegram_id"])
+        current = self.states.get(key)
+        expected_revision = state_data.get("state_revision")
+        if current is None:
+            if expected_revision is not None:
+                return False
+        elif current.get("state_revision") != expected_revision:
+            return False
+        self.put_conversation_state(state_data)
+        return True
 
     def put_pending_action(self, action_data: dict[str, Any]) -> None:
         self.pending[str(action_data["action_id"])] = dict(action_data)
@@ -209,6 +261,122 @@ def test_bedrock_failure_does_not_block_onboarding() -> None:
     asyncio.run(flow.link_channel(shop, 200, "@merkatotech"))
     assert db.get_shop("s2")["status"] == "live"
     assert "s2" not in vec.store
+
+
+def _setup_shop(shop_id: str, owner_id: int, step: str = "languages") -> dict[str, Any]:
+    return {
+        "shop_id": shop_id,
+        "owner_telegram_id": owner_id,
+        "status": "setup",
+        "setup_step": step,
+        "payment_accounts": [],
+    }
+
+
+def _language_button(db: FakeDB, tg: FakeTelegram, shop: dict[str, Any], owner_id: int) -> str:
+    db_port, vec_port = build_ports(db)
+    asyncio.run(SetupFlow(tg, db_port, vec_port).ask(shop, owner_id))
+    data = tg.sent[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert len(data.encode("utf-8")) <= 64
+    return data
+
+
+def _onboarding_callback(owner_id: int, data: str) -> dict[str, Any]:
+    return {
+        "id": "setup-callback",
+        "from": {"id": owner_id},
+        "data": data,
+        "message": {"chat": {"id": owner_id}, "message_id": 1},
+    }
+
+
+def _select_seller_shop(db: FakeDB, owner_id: int, shop_id: str) -> None:
+    assert db.put_conversation_state_if_unchanged(
+        {
+            "shop_id": "SYS#SESSION",
+            "buyer_telegram_id": owner_id,
+            "mode": "bot",
+            "cart": [],
+            "history": [],
+            "selected_seller_shop_id": shop_id,
+        }
+    )
+
+
+def test_bound_onboarding_callback_updates_the_selected_shop() -> None:
+    db, tg = FakeDB(), FakeTelegram()
+    shop_a = _setup_shop("shop-a", 100)
+    shop_b = _setup_shop("shop-b", 100)
+    db.put_shop(shop_a)
+    db.put_shop(shop_b)
+    _select_seller_shop(db, 100, "shop-a")
+    data = _language_button(db, tg, shop_a, 100)
+
+    asyncio.run(handle_onboarding_callback(_onboarding_callback(100, data), db=db, telegram=tg))
+
+    assert db.get_shop("shop-a")["languages"] == ["en"]
+    assert db.get_shop("shop-a")["setup_step"] == "phone"
+    assert "languages" not in db.get_shop("shop-b")
+
+
+def test_old_onboarding_button_cannot_update_another_selected_shop() -> None:
+    db, tg = FakeDB(), FakeTelegram()
+    shop_a = _setup_shop("shop-a", 100)
+    shop_b = _setup_shop("shop-b", 100)
+    db.put_shop(shop_a)
+    db.put_shop(shop_b)
+    _select_seller_shop(db, 100, "shop-b")
+    data = _language_button(db, tg, shop_a, 100)
+
+    asyncio.run(handle_onboarding_callback(_onboarding_callback(100, data), db=db, telegram=tg))
+
+    assert db.get_shop("shop-a")["setup_step"] == "languages"
+    assert "languages" not in db.get_shop("shop-a")
+    assert db.get_shop("shop-b")["setup_step"] == "languages"
+    assert "languages" not in db.get_shop("shop-b")
+
+
+def test_stale_onboarding_step_button_is_rejected_without_writes() -> None:
+    db, tg = FakeDB(), FakeTelegram()
+    shop = _setup_shop("shop-a", 100)
+    db.put_shop(shop)
+    data = _language_button(db, tg, shop, 100)
+    db.put_shop({**shop, "setup_step": "phone"})
+
+    asyncio.run(handle_onboarding_callback(_onboarding_callback(100, data), db=db, telegram=tg))
+
+    saved = db.get_shop("shop-a")
+    assert saved["setup_step"] == "phone"
+    assert "languages" not in saved
+
+
+def test_unauthorized_seller_cannot_use_another_shops_onboarding_button() -> None:
+    db, tg = FakeDB(), FakeTelegram()
+    shop = _setup_shop("shop-a", 100)
+    db.put_shop(shop)
+    data = _language_button(db, tg, shop, 100)
+
+    asyncio.run(handle_onboarding_callback(_onboarding_callback(200, data), db=db, telegram=tg))
+
+    saved = db.get_shop("shop-a")
+    assert saved["setup_step"] == "languages"
+    assert "languages" not in saved
+
+
+def test_legacy_onboarding_callback_remains_usable_for_single_shop() -> None:
+    db, tg = FakeDB(), FakeTelegram()
+    db.put_shop(_setup_shop("shop-a", 100))
+
+    asyncio.run(
+        handle_onboarding_callback(
+            _onboarding_callback(100, "onb:lang:both"),
+            db=db,
+            telegram=tg,
+        )
+    )
+
+    assert db.get_shop("shop-a")["languages"] == ["en", "am"]
+    assert db.get_shop("shop-a")["setup_step"] == "phone"
 
 
 def test_channel_sync_ing_ok_no_and_isolation() -> None:
