@@ -131,5 +131,5 @@ def test_checkout_stock_transaction_increments_stock_revision() -> None:
 
     stock_update = client.transact_write_items.call_args.kwargs["TransactItems"][0]["Update"]
     assert "stock_revision = if_not_exists(stock_revision, :zero) + :one" in stock_update["UpdateExpression"]
-    assert stock_update["ExpressionAttributeValues"][":zero"] == {"N": "0"}
-    assert stock_update["ExpressionAttributeValues"][":one"] == {"N": "1"}
+    assert stock_update["ExpressionAttributeValues"][":zero"] == 0
+    assert stock_update["ExpressionAttributeValues"][":one"] == 1

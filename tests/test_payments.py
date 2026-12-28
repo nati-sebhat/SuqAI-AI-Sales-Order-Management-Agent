@@ -303,3 +303,39 @@ def test_rejected_reference_can_be_resent_for_the_same_order_only():
     _reject(db, tg, _send_ref(db, tg, order_a, "Telebirr")["action_id"])
     assert _send_ref(db, tg, order_b, "Telebirr")["status"] == "duplicate_rejected"
     assert _send_ref(db, tg, order_a, "Telebirr")["status"] == "seller_review"
+
+
+def test_review_card_is_sent_as_the_receipt_caption() -> None:
+    import asyncio
+
+    from modules.payments.verifier import _close_review_card, _send_with_proof
+
+    class Fake:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+
+        async def send_photo(self, chat_id, photo, caption=None, reply_markup=None):
+            self.calls.append(("photo", photo))
+            if photo == "doc":
+                raise RuntimeError("can't use file of type Document as Photo")
+
+        async def send_document(self, chat_id, document, caption=None, reply_markup=None):
+            self.calls.append(("document", document, caption, reply_markup))
+
+        async def send_message(self, chat_id, text, reply_markup=None):
+            self.calls.append(("message", text))
+
+        async def edit_message_caption(self, chat_id, message_id, caption):
+            self.calls.append(("caption", caption))
+
+    fake = Fake()
+    keyboard = {"inline_keyboard": []}
+    asyncio.run(_send_with_proof(fake, 1, "doc", "details", keyboard))
+    asyncio.run(_send_with_proof(fake, 1, None, "typed reference"))
+    asyncio.run(_close_review_card(fake, 1, 5, {"caption": "details"}, "Approved"))
+    assert fake.calls == [
+        ("photo", "doc"),
+        ("document", "doc", "details", keyboard),
+        ("message", "typed reference"),
+        ("caption", "details\n\nApproved"),
+    ]

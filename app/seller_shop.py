@@ -54,7 +54,7 @@ def resolve_selected_shop(
     )
     if isinstance(selected_shop_id, str) and selected_shop_id.strip():
         shop = db.get_shop(selected_shop_id.strip())
-        if shop_is_owned_by(shop, owner_telegram_id):
+        if shop_is_owned_by(shop, owner_telegram_id) and not shop.get("closed"):
             return shop
 
     shops = owned_shops if owned_shops is not None else list_owned_shops(db, owner_telegram_id)

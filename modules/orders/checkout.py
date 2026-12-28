@@ -1043,7 +1043,16 @@ async def handle_checkout_callback(
     if not is_checkout_callback(data) or not isinstance(buyer_id, int):
         return
 
+    answered = False
+
     async def answer(text: str | None = None) -> None:
+        nonlocal answered
+        if answered:
+            # Telegram shows only the first answer to a tap, so say the rest in chat.
+            if text:
+                await telegram.send_message(buyer_id, text)
+            return
+        answered = True
         if callback_id:
             try:
                 await telegram.answer_callback_query(callback_id, text=text)

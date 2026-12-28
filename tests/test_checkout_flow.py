@@ -567,19 +567,19 @@ def test_checkout_transaction_uses_actual_table_keys_and_conditions():
     assert len(transactions) == 3
     assert transactions[0]["Update"]["TableName"] == "test-Products"
     assert transactions[0]["Update"]["Key"] == {
-        "shop_id": {"S": "s1"},
-        "product_id": {"S": "p1"},
+        "shop_id": "s1",
+        "product_id": "p1",
     }
     stock_update = transactions[0]["Update"]
     assert "AND #price = :price" in stock_update["ConditionExpression"]
     assert stock_update["ExpressionAttributeNames"]["#price"] == "price"
-    assert stock_update["ExpressionAttributeValues"][":price"] == {"N": "19.99"}
-    assert transactions[2]["Update"]["ExpressionAttributeValues"][":confirmation_version"] == {"N": "3"}
+    assert stock_update["ExpressionAttributeValues"][":price"] == Decimal("19.99")
+    assert transactions[2]["Update"]["ExpressionAttributeValues"][":confirmation_version"] == 3
     assert transactions[1]["Put"]["TableName"] == "test-Orders"
     assert transactions[1]["Put"]["ConditionExpression"] == "attribute_not_exists(#order_id)"
     state_update = transactions[2]["Update"]
     assert state_update["TableName"] == "test-ConversationState"
-    assert state_update["Key"]["buyer_telegram_id"] == {"S": "1"}
+    assert state_update["Key"]["buyer_telegram_id"] == "1"
     assert "#revision = :expected_revision" in state_update["ConditionExpression"]
     assert "#checkout.#checkout_id = :checkout_id" in state_update["ConditionExpression"]
     assert "#confirmation_version" in state_update["ConditionExpression"]

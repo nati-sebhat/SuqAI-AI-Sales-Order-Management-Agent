@@ -21,7 +21,7 @@ import httpx
 from adapters.dynamodb import DynamoDBAdapter
 from app.config import Settings, get_settings
 from app.models import Order, OrderStatus, PendingAction, ReceiptExtraction
-from app.seller_shop import resolve_selected_shop, shop_is_owned_by
+from app.seller_shop import shop_is_owned_by
 from app.telegram_client import TelegramAPIError, TelegramClient
 from modules.orders.fulfillment import send_seller_order_card
 
@@ -96,6 +96,15 @@ def _normalize_provider(raw: str | None) -> str:
     return aliases.get(cleaned, cleaned)
 
 
+def _masked_match(receiver_account: str, account_digits: str) -> bool:
+    """True if a masked number like 1********6789 fits the shop's account."""
+    masked = re.sub(r"[\s\-]", "", receiver_account)
+    if not re.fullmatch(r"\d*[*xX•]+\d+", masked):
+        return False
+    start, end = re.split(r"[*xX•]+", masked)
+    return len(end) >= 4 and account_digits.startswith(start) and account_digits.endswith(end)
+
+
 def _receiver_matches_shop(
     shop: dict[str, Any] | None,
     provider_norm: str,
@@ -124,13 +133,10 @@ def _receiver_matches_shop(
         if not acct_digits:
             continue
         acct_provider = _normalize_provider(str(acct.get("provider") or ""))
-        digits_match = acct_digits == target_digits or (
-            len(target_digits) >= 4
-            and acct_digits.endswith(target_digits)
-            and "*" in receiver_account
-        )
+        digits_match = acct_digits == target_digits or _masked_match(receiver_account, acct_digits)
         exact = acct_digits == target_digits
-        if digits_match and (exact or not provider_norm or not acct_provider or acct_provider == provider_norm):
+        masked_bank = "*" in receiver_account and len(target_digits) >= 5
+        if digits_match and (exact or masked_bank or not provider_norm or not acct_provider or acct_provider == provider_norm):
             return True
     return False
 
@@ -193,6 +199,50 @@ async def _edit_or_send(
                 return
             logger.debug("edit_message_text failed (chat=%s msg=%s): %s", chat_id, message_id, exc)
     await telegram.send_message(chat_id, text, reply_markup=reply_markup)
+
+
+_CAPTION_LIMIT = 1024  # Telegram's maximum for a photo or file caption
+
+
+async def _send_with_proof(
+    telegram: TelegramClient,
+    chat_id: int,
+    file_id: str | None,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+) -> None:
+    """Send the buyer's receipt with the details as its caption; plain text if that fails."""
+    if file_id:
+        # A receipt sent "as a file" cannot be re-sent as a photo, so try both.
+        for name in ("send_photo", "send_document"):
+            send = getattr(telegram, name, None)
+            if send is None:
+                continue
+            try:
+                await send(chat_id, file_id, caption=text[:_CAPTION_LIMIT], reply_markup=reply_markup)
+                return
+            except Exception as exc:
+                logger.warning("%s of receipt failed for chat=%s: %s", name, chat_id, exc)
+    await telegram.send_message(chat_id, text, reply_markup=reply_markup)
+
+
+async def _close_review_card(
+    telegram: TelegramClient,
+    chat_id: int,
+    message_id: int | None,
+    message: dict[str, Any],
+    status: str,
+) -> None:
+    """Show the decision on the review card, keeping the receipt and its details."""
+    caption = message.get("caption")
+    if caption and message_id is not None:
+        keep = str(caption)[: _CAPTION_LIMIT - len(status) - 2]
+        try:
+            await telegram.edit_message_caption(chat_id, message_id, f"{keep}\n\n{status}")
+            return
+        except Exception as exc:
+            logger.debug("edit_message_caption failed (chat=%s): %s", chat_id, exc)
+    await _edit_or_send(telegram, chat_id, message_id, status)
 
 
 def _format_seller_review_card(
@@ -432,6 +482,16 @@ async def verify_and_route_payment(
                     buyer_telegram_id=order.buyer_telegram_id, owner_telegram_id=owner_id,
                     provider_ref_key=provider_ref_key, payment_status="auto_verified", reviewed_by=None,
                 ):
+                    if owner_id is not None and receipt_photo_file_id:
+                        proof = (
+                            f"Shop: {shop.get('shop_name') or order.shop_id}\n"
+                            f"Payment auto-verified — Order {order.order_id}\n"
+                            f"Buyer: {order.buyer_name} ({order.buyer_phone})\n"
+                            f"Amount: {_format_etb(paid)} {currency}\n"
+                            f"Provider: {provider}\n"
+                            f"Reference: {tx_ref_norm}"
+                        )
+                        await _send_with_proof(telegram, owner_id, receipt_photo_file_id, proof)
                     return {"status": "auto_verified", "provider_ref_key": provider_ref_key}
             except Exception as exc:
                 logger.warning("Auto-verify call failed for %s: %s", order.order_id, exc)
@@ -477,7 +537,8 @@ async def verify_and_route_payment(
             receiver_match=receiver_match,
             auto_verify_note=auto_verify_note,
         )
-        await telegram.send_message(owner_id, card, reply_markup=keyboard)
+        card = f"Shop: {shop.get('shop_name') or order.shop_id}\n{card}"
+        await _send_with_proof(telegram, owner_id, receipt_photo_file_id, card, keyboard)
 
     await telegram.send_message(
         order.buyer_telegram_id,
@@ -521,12 +582,7 @@ async def handle_payment_callback(
         return
     shop_id = str(pending.get("shop_id") or "")
     shop = db.get_shop(shop_id) if shop_id else None
-    selected_shop = resolve_selected_shop(db, sender_id)
-    if (
-        not shop_is_owned_by(shop, sender_id)
-        or not isinstance(selected_shop, dict)
-        or str(selected_shop.get("shop_id") or "") != shop_id
-    ):
+    if not shop_is_owned_by(shop, sender_id):
         await _safe_answer(telegram, callback_id, text="You cannot review this payment.", show_alert=True)
         return
 
@@ -563,7 +619,7 @@ async def handle_payment_callback(
             return
         await _safe_answer(telegram, callback_id, text="Payment approved.")
         if chat_id is not None:
-            await _edit_or_send(telegram, chat_id, message_id, f"Approved — order {order_id} marked PAID.")
+            await _close_review_card(telegram, chat_id, message_id, message, f"Approved — order {order_id} marked PAID.")
         return
 
     # Reject path: move payment_review -> awaiting_payment so buyer can resubmit
@@ -582,7 +638,7 @@ async def handle_payment_callback(
     await _safe_answer(telegram, callback_id, text="Payment rejected.")
     if chat_id is not None:
         status_note = f"Rejected — order {order_id} reopened for payment." if reverted else f"Rejected — order {order_id} state unchanged."
-        await _edit_or_send(telegram, chat_id, message_id, status_note)
+        await _close_review_card(telegram, chat_id, message_id, message, status_note)
     if buyer_id is not None:
         await telegram.send_message(
             buyer_id,

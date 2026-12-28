@@ -796,14 +796,10 @@ def test_dynamodb_handoff_creation_uses_atomic_transaction() -> None:
     owner_condition = transaction[0]["Update"]["ConditionExpression"]
     assert owner_condition == "attribute_not_exists(handoff_buyer_id) OR #ttl < :now"
     assert "handoff_buyer_id = :buyer_id" not in owner_condition
-    assert transaction[0]["Update"]["Key"]["shop_id"] == {"S": "SYS#SESSION"}
-    assert transaction[1]["Update"]["Key"]["shop_id"] == {"S": "shop_a"}
-    assert transaction[0]["Update"]["ExpressionAttributeValues"][":handoff_session_id"] == {
-        "S": handoff_session_id
-    }
-    assert transaction[1]["Update"]["ExpressionAttributeValues"][":handoff_session_id"] == {
-        "S": handoff_session_id
-    }
+    assert transaction[0]["Update"]["Key"]["shop_id"] == "SYS#SESSION"
+    assert transaction[1]["Update"]["Key"]["shop_id"] == "shop_a"
+    assert transaction[0]["Update"]["ExpressionAttributeValues"][":handoff_session_id"] == handoff_session_id
+    assert transaction[1]["Update"]["ExpressionAttributeValues"][":handoff_session_id"] == handoff_session_id
 
     resource.meta.client.transact_write_items.side_effect = ClientError(
         {
