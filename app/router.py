@@ -39,6 +39,7 @@ RouteHandler = Callable[..., Awaitable[Any]]
 _SESSION_SHOP_ID = "SYS#SESSION"
 _QUOTA_SHOP_PREFIX = "QUOTA#"
 _SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+_SESSION_SAVE_ATTEMPTS = 3
 _QUOTA_TTL_SECONDS = 2 * 24 * 3600  # 48 hours
 
 _START_PARAM_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
