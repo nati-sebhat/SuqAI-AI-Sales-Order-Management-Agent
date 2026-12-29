@@ -6,6 +6,10 @@ Bot token is read from environment config; bot username is fetched dynamically v
 
 from __future__ import annotations
 
+import html
+import re
+
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -13,6 +17,26 @@ import httpx
 
 class TelegramAPIError(RuntimeError):
     """Raised when the Telegram Bot API returns an unsuccessful response."""
+
+
+def _plain(value: Any) -> Any:
+    """DynamoDB returns numbers as Decimal, which JSON cannot encode."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _rich(text: str) -> tuple[str, str | None]:
+    """Convert the AI's Markdown bold and bullets into what Telegram can show."""
+    text = re.sub(r"(?m)^(\s*)[*-] +", "\\1\u2022 ", text)
+    if not re.search(r"\*\*.+?\*\*", text):
+        return text, None
+    safe = html.escape(text, quote=False)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe), "HTML"
 
 
 class TelegramClient:
@@ -39,6 +63,7 @@ class TelegramClient:
         timeout: float | None = None,
     ) -> Any:
         req_timeout = self._timeout if timeout is None else timeout
+        payload = _plain(payload)
         try:
             async with httpx.AsyncClient(timeout=req_timeout) as client:
                 response = await client.post(f"{self._base_url}/{method}", json=payload)
@@ -83,11 +108,24 @@ class TelegramClient:
             self._cached_username = str(username)
         return self._cached_username
 
+    async def get_chat(self, chat_id: int | str) -> dict[str, Any]:
+        """Fetch metadata for a user, group, or channel."""
+        from decimal import Decimal
+
+        clean_chat_id = int(chat_id) if isinstance(chat_id, Decimal) else chat_id
+        result = await self._post("getChat", {"chat_id": clean_chat_id})
+        if not isinstance(result, dict):
+            raise TelegramAPIError("Telegram API getChat returned unexpected result.")
+        return result
+
     async def get_chat_member(self, chat_id: int | str, user_id: int) -> dict[str, Any]:
         """Fetch a user's or bot's membership status in a channel or group."""
+        from decimal import Decimal
+
+        clean_chat_id = int(chat_id) if isinstance(chat_id, Decimal) else chat_id
         result = await self._post(
             "getChatMember",
-            {"chat_id": chat_id, "user_id": user_id},
+            {"chat_id": clean_chat_id, "user_id": int(user_id)},
         )
         if not isinstance(result, dict):
             raise TelegramAPIError("Telegram API getChatMember returned unexpected result.")
@@ -102,6 +140,8 @@ class TelegramClient:
         reply_to_message_id: int | None = None,
     ) -> dict[str, Any]:
         """Send a text message to a Telegram user, group, or channel."""
+        if parse_mode is None:
+            text, parse_mode = _rich(text)
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
@@ -110,6 +150,69 @@ class TelegramClient:
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = reply_to_message_id
         return await self._post("sendMessage", payload)
+
+    async def send_photo(
+        self,
+        chat_id: int | str,
+        photo: str,
+        caption: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send a photo already on Telegram's servers, identified by file_id."""
+        return await self._send_file("sendPhoto", "photo", chat_id, photo, caption, reply_markup)
+
+    async def send_document(
+        self,
+        chat_id: int | str,
+        document: str,
+        caption: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send a file (PDF or uncompressed image) already on Telegram's servers."""
+        return await self._send_file("sendDocument", "document", chat_id, document, caption, reply_markup)
+
+    async def _send_file(
+        self,
+        method: str,
+        field: str,
+        chat_id: int | str,
+        file_id: str,
+        caption: str | None,
+        reply_markup: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, field: file_id}
+        if caption:
+            caption, parse_mode = _rich(caption)
+            payload["caption"] = caption
+            if parse_mode is not None:
+                payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self._post(method, payload)
+
+    async def edit_message_caption(self, chat_id: int | str, message_id: int, caption: str) -> Any:
+        """Replace a photo/file caption; this also removes its inline buttons."""
+        payload = {"chat_id": chat_id, "message_id": message_id, "caption": caption}
+        return await self._post("editMessageCaption", payload)
+
+    async def upload_photo(self, chat_id: int | str, image: bytes) -> dict[str, Any]:
+        """Upload image bytes; the reply holds the photo's file_id."""
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.post(
+                    f"{self._base_url}/sendPhoto",
+                    data={"chat_id": str(int(chat_id)), "disable_notification": "true"},
+                    files={"photo": ("product.jpg", image)},
+                )
+            data = response.json()
+        except (httpx.RequestError, ValueError) as exc:
+            raise TelegramAPIError(f"Photo upload failed: {type(exc).__name__}") from None
+        if not data.get("ok"):
+            raise TelegramAPIError(f"Photo upload failed: {self._scrub_token(str(data.get('description')))}")
+        return data["result"]
+
+    async def delete_message(self, chat_id: int | str, message_id: int) -> bool:
+        return bool(await self._post("deleteMessage", {"chat_id": chat_id, "message_id": message_id}))
 
     async def edit_message_text(
         self,

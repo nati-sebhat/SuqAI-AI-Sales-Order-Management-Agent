@@ -56,6 +56,15 @@ class Settings(BaseModel):
     s3_bucket_name: str = ""
     dynamodb_table_prefix: str = ""
 
+    # LLM provider ("gemini" or "bedrock")
+    llm_provider: Literal["gemini", "bedrock"] = "gemini"
+
+    # Gemini API (REST over httpx)
+    gemini_api_key: str = ""
+    gemini_chat_model: str = "gemini-3.5-flash-lite"
+    gemini_embed_model: str = "gemini-embedding-2"
+    gemini_embed_dimensions: int = Field(default=768, ge=1)
+
     # Bedrock models
     bedrock_chat_model_id: str = "amazon.nova-lite-v1:0"
     bedrock_embed_model_id: str = "amazon.titan-embed-text-v2:0"
@@ -90,9 +99,22 @@ class Settings(BaseModel):
         """Load configuration from environment variables."""
         raw_env = _env_str("APP_ENV", "local").lower()
         app_env: Literal["local", "aws"] = "aws" if raw_env == "aws" else "local"
+        gemini_api_key = _env_str("GEMINI_API_KEY", "")
+        raw_provider = _env_str(
+            "LLM_PROVIDER",
+            "gemini" if gemini_api_key else "bedrock",
+        ).lower()
+        llm_provider: Literal["gemini", "bedrock"] = (
+            "gemini" if raw_provider == "gemini" else "bedrock"
+        )
 
         return cls(
             app_env=app_env,
+            llm_provider=llm_provider,
+            gemini_api_key=gemini_api_key,
+            gemini_chat_model=_env_str("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite"),
+            gemini_embed_model=_env_str("GEMINI_EMBED_MODEL", "gemini-embedding-2"),
+            gemini_embed_dimensions=_env_int("GEMINI_EMBED_DIMENSIONS", 768),
             telegram_bot_token=_env_str("TELEGRAM_BOT_TOKEN", ""),
             telegram_webhook_secret=_env_str("TELEGRAM_WEBHOOK_SECRET", ""),
             aws_region=_env_str("AWS_REGION", "eu-north-1"),

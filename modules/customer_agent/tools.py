@@ -15,6 +15,8 @@ from app.models import CartItem
 
 logger = logging.getLogger(__name__)
 
+_CART_UPDATE_RETRIES = 3
+
 
 def _get_db(db: DynamoDBAdapter | None = None) -> DynamoDBAdapter:
     if db is not None:
@@ -110,6 +112,7 @@ def search_products(
     shop_id: str,
     query: str,
     top_k: int = 5,
+    in_stock_only: bool = False,
     *,
     db: DynamoDBAdapter | None = None,
     vector_store: S3VectorAdapter | None = None,
@@ -122,6 +125,8 @@ def search_products(
         return []
     if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k <= 0:
         return []
+    if not isinstance(in_stock_only, bool):
+        in_stock_only = False
 
     clean_shop_id = shop_id.strip()
     clean_query = query.strip()
@@ -172,7 +177,12 @@ def search_products(
             if price is None:
                 continue
 
-            stock_qty = int(product.get("stock_qty", 0))
+            try:
+                stock_qty = max(0, int(product.get("stock_qty", 0)))
+            except (TypeError, ValueError):
+                stock_qty = 0
+            if in_stock_only and stock_qty <= 0:
+                continue
             results.append(
                 {
                     "type": "product",
@@ -188,6 +198,8 @@ def search_products(
                 }
             )
         else:
+            if in_stock_only:
+                continue
             chunk_text = str(chunk.get("text", "")).strip()
             if chunk_text:
                 results.append(
@@ -311,61 +323,165 @@ def add_to_cart(
     if available <= 0:
         return {"ok": False, "error": f"{product['name']} is currently out of stock."}
 
+    for _ in range(_CART_UPDATE_RETRIES):
+        try:
+            state = db_adapter.get_conversation_state(clean_shop_id, buyer_telegram_id) or {
+                "shop_id": clean_shop_id,
+                "buyer_telegram_id": buyer_telegram_id,
+                "mode": "bot",
+                "cart": [],
+                "history": [],
+            }
+        except Exception:
+            logger.exception(
+                "add_to_cart get_conversation_state failed for shop_id=%s buyer=%s",
+                clean_shop_id,
+                buyer_telegram_id,
+            )
+            return {"ok": False, "error": "Unable to load your cart right now."}
+
+        cart: list[dict[str, Any]] = [dict(item) for item in state.get("cart", [])]
+        existing = next((item for item in cart if item.get("product_id") == clean_product_id), None)
+        new_qty = (int(existing["qty"]) if existing else 0) + qty
+
+        if new_qty > available:
+            return {
+                "ok": False,
+                "error": f"Only {available} unit(s) of {product['name']} available in stock.",
+                "available_stock": available,
+            }
+
+        validated_item = CartItem(
+            product_id=clean_product_id,
+            name=str(product["name"]),
+            qty=new_qty,
+            unit_price=unit_price,
+        ).model_dump(mode="python")
+
+        if existing is not None:
+            existing.update(validated_item)
+        else:
+            cart.append(validated_item)
+
+        state["shop_id"] = clean_shop_id
+        state["buyer_telegram_id"] = buyer_telegram_id
+        state["cart"] = cart
+        state["ttl"] = _cart_ttl_epoch()
+
+        try:
+            if db_adapter.put_conversation_state_if_unchanged(state):
+                return {"ok": True, "cart": _compute_cart_summary(cart)}
+        except Exception:
+            logger.exception(
+                "add_to_cart conditional state write failed for shop_id=%s buyer=%s",
+                clean_shop_id,
+                buyer_telegram_id,
+            )
+            return {"ok": False, "error": "Unable to save your cart right now."}
+
+    return {
+        "ok": False,
+        "error": "Your cart changed while you were updating it. Please try again.",
+    }
+
+
+def set_cart_quantity(
+    shop_id: str,
+    buyer_telegram_id: int,
+    product_id: str,
+    qty: int,
+    *,
+    db: DynamoDBAdapter | None = None,
+) -> dict[str, Any]:
+    """Set an existing cart item's exact quantity using live product data."""
+    if not isinstance(shop_id, str) or not shop_id.strip():
+        return {"ok": False, "error": "Invalid shop_id."}
+    if not _is_valid_telegram_id(buyer_telegram_id):
+        return {"ok": False, "error": "Invalid buyer_telegram_id."}
+    if not isinstance(product_id, str) or not product_id.strip():
+        return {"ok": False, "error": "Invalid product_id."}
+    if not _is_valid_qty(qty):
+        return {"ok": False, "error": "Quantity must be a positive integer."}
+
+    clean_shop_id = shop_id.strip()
+    clean_product_id = product_id.strip()
+
     try:
-        state = db_adapter.get_conversation_state(clean_shop_id, buyer_telegram_id) or {
-            "shop_id": clean_shop_id,
-            "buyer_telegram_id": buyer_telegram_id,
-            "mode": "bot",
-            "cart": [],
-            "history": [],
-        }
+        db_adapter = _get_db(db)
+        product = db_adapter.get_product(clean_shop_id, clean_product_id)
     except Exception:
         logger.exception(
-            "add_to_cart get_conversation_state failed for shop_id=%s buyer=%s",
+            "set_cart_quantity get_product failed for shop_id=%s product_id=%s",
             clean_shop_id,
-            buyer_telegram_id,
+            clean_product_id,
         )
-        return {"ok": False, "error": "Unable to load your cart right now."}
+        return {"ok": False, "error": "Unable to access product catalog right now."}
 
-    cart: list[dict[str, Any]] = [dict(item) for item in state.get("cart", [])]
-    existing = next((item for item in cart if item.get("product_id") == clean_product_id), None)
-    new_qty = (int(existing["qty"]) if existing else 0) + qty
+    if not product or not product.get("is_active", True):
+        return {"ok": False, "error": "Product not found or unavailable."}
 
-    if new_qty > available:
+    unit_price = _to_decimal_price(product.get("price"))
+    if unit_price is None:
+        return {"ok": False, "error": "Product price is invalid or unavailable."}
+
+    try:
+        available = max(0, int(product.get("stock_qty", 0)))
+    except (TypeError, ValueError):
+        available = 0
+    if qty > available:
         return {
             "ok": False,
             "error": f"Only {available} unit(s) of {product['name']} available in stock.",
             "available_stock": available,
         }
 
-    validated_item = CartItem(
-        product_id=clean_product_id,
-        name=str(product["name"]),
-        qty=new_qty,
-        unit_price=unit_price,
-    ).model_dump(mode="python")
+    for _ in range(_CART_UPDATE_RETRIES):
+        try:
+            state = db_adapter.get_conversation_state(clean_shop_id, buyer_telegram_id)
+        except Exception:
+            logger.exception(
+                "set_cart_quantity get_conversation_state failed for shop_id=%s buyer=%s",
+                clean_shop_id,
+                buyer_telegram_id,
+            )
+            return {"ok": False, "error": "Unable to load your cart right now."}
 
-    if existing is not None:
-        existing.update(validated_item)
-    else:
-        cart.append(validated_item)
+        if not isinstance(state, dict):
+            return {"ok": False, "error": "Product is not in your cart."}
 
-    state["shop_id"] = clean_shop_id
-    state["buyer_telegram_id"] = buyer_telegram_id
-    state["cart"] = cart
-    state["ttl"] = _cart_ttl_epoch()
+        cart: list[dict[str, Any]] = [dict(item) for item in state.get("cart", [])]
+        existing = next((item for item in cart if item.get("product_id") == clean_product_id), None)
+        if existing is None:
+            return {"ok": False, "error": "Product is not in your cart."}
 
-    try:
-        db_adapter.put_conversation_state(state)
-    except Exception:
-        logger.exception(
-            "add_to_cart put_conversation_state failed for shop_id=%s buyer=%s",
-            clean_shop_id,
-            buyer_telegram_id,
+        existing.update(
+            CartItem(
+                product_id=clean_product_id,
+                name=str(product["name"]),
+                qty=qty,
+                unit_price=unit_price,
+            ).model_dump(mode="python")
         )
-        return {"ok": False, "error": "Unable to save your cart right now."}
+        state["shop_id"] = clean_shop_id
+        state["buyer_telegram_id"] = buyer_telegram_id
+        state["cart"] = cart
+        state["ttl"] = _cart_ttl_epoch()
 
-    return {"ok": True, "cart": _compute_cart_summary(cart)}
+        try:
+            if db_adapter.put_conversation_state_if_unchanged(state):
+                return {"ok": True, "cart": _compute_cart_summary(cart)}
+        except Exception:
+            logger.exception(
+                "set_cart_quantity conditional state write failed for shop_id=%s buyer=%s",
+                clean_shop_id,
+                buyer_telegram_id,
+            )
+            return {"ok": False, "error": "Unable to update your cart right now."}
+
+    return {
+        "ok": False,
+        "error": "Your cart changed while you were updating it. Please try again.",
+    }
 
 
 def remove_from_cart(
@@ -388,36 +504,46 @@ def remove_from_cart(
 
     try:
         db_adapter = _get_db(db)
-        state = db_adapter.get_conversation_state(clean_shop_id, buyer_telegram_id)
     except Exception:
-        logger.exception(
-            "remove_from_cart get_conversation_state failed for shop_id=%s buyer=%s",
-            clean_shop_id,
-            buyer_telegram_id,
-        )
+        logger.exception("remove_from_cart failed to initialize database adapter")
         return {"ok": False, "error": "Unable to load your cart right now."}
 
-    if not state:
-        return {"ok": True, "removed": False, "cart": _compute_cart_summary([])}
+    for _ in range(_CART_UPDATE_RETRIES):
+        try:
+            state = db_adapter.get_conversation_state(clean_shop_id, buyer_telegram_id)
+        except Exception:
+            logger.exception(
+                "remove_from_cart get_conversation_state failed for shop_id=%s buyer=%s",
+                clean_shop_id,
+                buyer_telegram_id,
+            )
+            return {"ok": False, "error": "Unable to load your cart right now."}
 
-    cart = [dict(item) for item in state.get("cart", [])]
-    new_cart = [item for item in cart if item.get("product_id") != clean_product_id]
-    removed = len(new_cart) != len(cart)
+        if not state:
+            return {"ok": True, "removed": False, "cart": _compute_cart_summary([])}
 
-    if removed:
+        cart = [dict(item) for item in state.get("cart", [])]
+        new_cart = [item for item in cart if item.get("product_id") != clean_product_id]
+        if len(new_cart) == len(cart):
+            return {"ok": True, "removed": False, "cart": _compute_cart_summary(new_cart)}
+
         state["cart"] = new_cart
         state["ttl"] = _cart_ttl_epoch()
         try:
-            db_adapter.put_conversation_state(state)
+            if db_adapter.put_conversation_state_if_unchanged(state):
+                return {"ok": True, "removed": True, "cart": _compute_cart_summary(new_cart)}
         except Exception:
             logger.exception(
-                "remove_from_cart put_conversation_state failed for shop_id=%s buyer=%s",
+                "remove_from_cart conditional state write failed for shop_id=%s buyer=%s",
                 clean_shop_id,
                 buyer_telegram_id,
             )
             return {"ok": False, "error": "Unable to update your cart right now."}
 
-    return {"ok": True, "removed": removed, "cart": _compute_cart_summary(new_cart)}
+    return {
+        "ok": False,
+        "error": "Your cart changed while you were updating it. Please try again.",
+    }
 
 
 def view_cart(
