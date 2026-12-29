@@ -1,5 +1,4 @@
 # Environment & secrets
-.env
 
 # Virtual environments
 venv/
@@ -19,3 +18,5 @@ dist/
 local_data/
 .pytest_cache/
 .venc/
+config.bat
+node_modules
