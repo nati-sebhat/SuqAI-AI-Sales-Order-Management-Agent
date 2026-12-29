@@ -1,0 +1,88 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Product manager</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#17202a;--mute:#6b7280;--line:#dde0e5;--acc:#0b7a53;--warn:#fff4d6;--bad:#c0392b;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#121519;--card:#1c2127;--ink:#e8eaed;--mute:#9aa3af;--line:#313842;--acc:#2fbf8a;--warn:#3a3118;--bad:#ff7b6b;color-scheme:dark}}
+body{margin:0;padding:16px 16px 90px;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+main{max-width:980px;margin:auto}h2{margin:0 0 4px}small{color:var(--mute)}
+input,textarea,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;box-sizing:border-box}
+button{cursor:pointer}button.go{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+.tools{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}#q{flex:1;min-width:160px}
+.item{display:grid;grid-template-columns:64px 2fr 110px 90px auto;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px;margin-bottom:8px}
+.item textarea{grid-column:2/-1;resize:vertical;min-height:38px}
+.item.changed{border-color:var(--acc);border-width:2px}.item.gone{opacity:.45}.bad{border-color:var(--bad)!important}
+.low{background:var(--warn)}
+.pic{width:64px;height:64px;border-radius:8px;border:1px dashed var(--line);display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer;color:var(--mute);font-size:12px}
+.pic img{width:100%;height:100%;object-fit:cover}
+footer{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px;display:flex;gap:12px;justify-content:center;align-items:center}
+details{margin:8px 0}details textarea{width:100%;height:90px}
+@media(max-width:600px){.item{grid-template-columns:64px 1fr 1fr}.item .name{grid-column:2/-1}.item textarea{grid-column:1/-1}}
+</style>
+<main><h2>Product manager</h2><small id="count"></small>
+<div class="tools"><input id="q" placeholder="Search products">
+<select id="f"><option value="">All</option><option value="low">Low stock (2 or less)</option><option value="empty">Missing price or stock</option></select>
+<button id="add">+ Add product</button><button id="fill">Fill empty stock</button><button id="csv">Download CSV</button></div>
+<details><summary>Paste many products from Excel or Sheets</summary>
+<p><small>One product per line: name, price, stock, description (tab or comma separated).</small></p>
+<textarea id="paste"></textarea><button id="addpaste">Add these</button></details>
+<div id="list"></div></main>
+<footer><span id="msg" role="status"></span><button id="reload">Discard changes</button><button id="save" class="go">Save</button></footer>
+<input type="file" id="file" accept="image/*" hidden>
+<script>
+const token=location.hash.slice(1),$=id=>document.getElementById(id);
+let items=[],target=null;
+async function api(url,opt={}){const r=await fetch(url,{...opt,headers:{"X-Edit-Token":token,...opt.headers}});
+ if(!r.ok){let d="Something went wrong ("+r.status+")";try{d=(await r.json()).detail}catch(e){}throw Error(d)}return r}
+const say=t=>$("msg").textContent=t;
+const dirty=()=>items.filter(p=>p.changed);
+function status(){const n=dirty().length;$("save").textContent=n?"Save "+n+" change"+(n>1?"s":""):"Save";
+ $("count").textContent=items.length+" products, "+items.filter(p=>p.draft).length+" not saved yet"}
+function field(p,box,key,label,cls){const e=document.createElement(key=="description"?"textarea":"input");
+ e.value=p[key]??"";e.placeholder=label;e.setAttribute("aria-label",label);e.className=cls||"";
+ if(key=="price"||key=="stock")e.inputMode="decimal";
+ e.oninput=()=>{p[key]=e.value;p.changed=true;e.classList.remove("bad");box.classList.add("changed");status()};box.append(e)}
+function card(p){const box=document.createElement("div");p.box=box;
+ box.className="item"+(p.changed?" changed":"")+(p.remove?" gone":"")+(p.stock!==""&&+p.stock<=2?" low":"");
+ const pic=document.createElement("div");pic.className="pic";pic.textContent=p.photo?"…":"+ photo";pic.title="Add or change photo";
+ pic.onclick=()=>{target=p;$("file").click()};box.append(pic);
+ const show=src=>{const i=new Image();i.src=src;i.alt=p.name;pic.replaceChildren(i)};
+ if(p.preview)show(p.preview);else if(p.photo&&p.id)api("/api/photo/"+encodeURIComponent(p.id)).then(r=>r.blob()).then(b=>show(p.preview=URL.createObjectURL(b))).catch(()=>pic.textContent="photo");
+ field(p,box,"name","Name","name");field(p,box,"price","Price (ETB)");field(p,box,"stock","Stock");
+ const del=document.createElement("button");del.textContent=p.remove?"Undo":"Delete";
+ del.onclick=()=>{if(!p.id){items=items.filter(x=>x!==p)}else{p.remove=!p.remove;p.changed=true}render()};box.append(del);
+ field(p,box,"description","Description (buyers' assistant reads this)");return box}
+function render(){const q=$("q").value.toLowerCase(),f=$("f").value;
+ $("list").replaceChildren(...items.filter(p=>!p.id&&!p.name?true:(p.name+" "+p.description).toLowerCase().includes(q)&&
+  (!f||(f=="low"?p.stock!==""&&+p.stock<=2:p.price===""||p.stock===""))).map(card));status()}
+const blank=o=>({name:"",price:"",stock:"",description:"",photo:"",changed:true,...o});
+async function load(){say("Loading…");items=await(await api("/api/products")).json();
+ items.forEach(p=>{p.stock_was=p.stock;if(p.draft)p.changed=true});render();say(items.length?"":"No products yet. Add one.")}
+$("q").oninput=$("f").onchange=render;
+$("add").onclick=()=>{items.unshift(blank());$("q").value="";$("f").value="";render();items[0].box.querySelector(".name").focus()};
+$("fill").onclick=()=>{const v=prompt("Stock for every product that has none:");if(!/^\d+$/.test(v||""))return;
+ items.forEach(p=>{if(p.stock===""){p.stock=v;p.changed=true}});render()};
+$("addpaste").onclick=()=>{for(const line of $("paste").value.split("\n")){if(!line.trim())continue;
+ const [name,price="",stock="",...d]=line.split(line.includes("\t")?"\t":",").map(s=>s.trim());
+ if(name.toLowerCase()!="name")items.unshift(blank({name,price,stock,description:d.join(", ")}))}$("paste").value="";render()};
+$("csv").onclick=()=>{const cell=v=>'"'+String(v??"").replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';
+ const text=["name,price,stock,description",...items.map(p=>[p.name,p.price,p.stock,p.description].map(cell).join(","))].join("\n");
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+text],{type:"text/csv"}));a.download="products.csv";a.click()};
+$("file").onchange=async()=>{const file=$("file").files[0];$("file").value="";if(!file)return;const p=target;say("Uploading photo…");
+ try{const img=await createImageBitmap(file),k=Math.min(1,1000/Math.max(img.width,img.height)),c=document.createElement("canvas");
+ c.width=img.width*k;c.height=img.height*k;c.getContext("2d").drawImage(img,0,0,c.width,c.height);
+ const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",.82));
+ p.photo=(await(await api("/api/photo",{method:"POST",body:blob})).json()).photo;p.preview=URL.createObjectURL(blob);p.changed=true;render();say("Photo added. Press Save.")}
+ catch(e){say(e.message)}};
+$("save").onclick=async()=>{const rows=dirty();if(!rows.length)return say("Nothing to save.");
+ const wrong=rows.filter(p=>!p.remove&&!(String(p.name).trim()&&+p.price>0&&/^\d+$/.test(p.stock)));
+ if(wrong.length){$("q").value="";$("f").value="";render();
+  wrong.forEach(p=>p.box.querySelectorAll("input").forEach((e,i)=>{const v=e.value.trim();if(i==0?!v:i==1?!(+v>0):!/^\d+$/.test(v))e.classList.add("bad")}));
+  wrong[0].box.scrollIntoView({block:"center"});return say("Fill the red fields.")}
+ $("save").disabled=true;say("Saving…");
+ try{const body=rows.map(({box,preview,changed,draft,...p})=>p.remove?{...p,name:p.name||"removed",price:+p.price>0?p.price:1,stock:/^\d+$/.test(p.stock)?p.stock:0}:p);
+  const d=await(await api("/api/products",{method:"POST",body:JSON.stringify(body),headers:{"Content-Type":"application/json"}})).json();
+  await load();say("Saved "+d.saved+" products ✓")}catch(e){say(e.message)}$("save").disabled=false};
+$("reload").onclick=()=>{if(!dirty().length||confirm("Discard your changes?"))load().catch(e=>say(e.message))};
+onbeforeunload=e=>{if(items.some(p=>p.changed&&!p.draft))e.preventDefault()};
+load().catch(e=>say(e.message));
+</script></html>

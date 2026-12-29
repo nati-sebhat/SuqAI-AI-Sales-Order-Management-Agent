@@ -118,7 +118,8 @@ class BedrockAdapter:
         ocr_prompt = prompt or (
             "Extract Ethiopian bank or mobile-money payment receipt fields. "
             "Return ONLY a valid JSON object (no markdown fences or extra text) with keys: "
-            "provider, transaction_ref, amount, receiver_account, receiver_name, timestamp, "
+            "provider (the app or bank that SENT the money), transaction_ref, amount (the main amount, "
+            "without a minus sign), service_fee (0 if none), receiver_account, receiver_name, timestamp, "
             "is_readable (boolean), raw_notes. Set is_readable=false if blurry or cropped."
         )
         messages = [
@@ -201,6 +202,7 @@ class BedrockAdapter:
             provider=cls._clean_opt_str(data.get("provider")),
             transaction_ref=cls._clean_opt_str(data.get("transaction_ref")),
             amount=cls._parse_amount(data.get("amount")),
+            service_fee=cls._parse_amount(data.get("service_fee")),
             receiver_account=cls._clean_opt_str(data.get("receiver_account")),
             receiver_name=cls._clean_opt_str(data.get("receiver_name")),
             timestamp=cls._clean_opt_str(data.get("timestamp")),

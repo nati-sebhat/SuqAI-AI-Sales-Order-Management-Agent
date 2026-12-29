@@ -4,3 +4,4 @@ pydantic
 httpx
 numpy
 python-dotenv
+uvicorn

@@ -24,8 +24,14 @@ class SellerOnboarding:
             await self.setup.start(user_id, chat_id)
             return True
 
-        shop = await self.db.get_shop_by_owner(user_id)
-        if not shop:
+        shops = await self.db.list_shops_by_owner(user_id)
+        if len(shops) > 1:
+            await self.tg.send_message(chat_id, "Select a shop in the seller chat with /shops before continuing.")
+            return True
+        if not shops:
+            return False
+        shop = await self.db.get_shop_by_id(str(shops[0].get("shop_id") or ""))
+        if not shop or str(shop.get("owner_telegram_id")) != str(user_id):
             return False
         if shop["status"] == "setup":
             await self.setup.on_message(shop, chat_id, message)
@@ -48,8 +54,17 @@ class SellerOnboarding:
         if data.startswith("onb:"):
             await self.setup.on_callback(user_id, chat_id, data)
         else:
-            shop = await self.db.get_shop_by_owner(user_id)
-            if shop and shop["status"] != "setup":
+            parts = data.split(":", 2)
+            action_id = parts[2] if len(parts) == 3 else ""
+            shop_id = action_id[3:] if action_id.startswith("imp") else ""
+            shop = await self.db.get_shop_by_id(shop_id) if shop_id else None
+            owner_shops = await self.db.list_shops_by_owner(user_id)
+            if (
+                shop
+                and str(shop.get("owner_telegram_id")) == str(user_id)
+                and any(str(owned.get("shop_id") or "") == shop_id for owned in owner_shops)
+                and shop["status"] != "setup"
+            ):
                 await self.importer.on_callback(shop, chat_id, data)
         return True
 
